@@ -18,7 +18,6 @@ import {
   Plug,
   PlugZap,
   Plus,
-  RefreshCw,
   Search,
   Star,
   Table2,
@@ -51,6 +50,7 @@ const workspaceStore = useWorkspaceStore();
 const toasts = useToastStore();
 
 const filterQuery = ref('');
+const collapsedGroups = reactive<Record<string, boolean>>({});
 const expandedSessions = reactive<Record<string, boolean>>({});
 const expandedDbs = reactive<Record<string, boolean>>({});
 const expandedSchemas = reactive<Record<string, boolean>>({});
@@ -146,6 +146,41 @@ const filteredProfiles = computed(() => {
   return connStore.profiles.filter(
     (p) => profileMatchesSelf(p) || profileHasDescendantMatch(p),
   );
+});
+
+const groupedProfiles = computed(() => {
+  const list = filteredProfiles.value;
+  const knownGroupIds = new Set(connStore.groups.map((g) => g.id));
+  const sections: {
+    id: string;
+    name: string;
+    color: string;
+    profiles: ConnectionProfile[];
+  }[] = [];
+
+  for (const g of connStore.groups) {
+    const items = list.filter((p) => p.groupId === g.id);
+    if (items.length > 0) {
+      sections.push({
+        id: g.id,
+        name: g.name,
+        color: g.color ?? '#64748b',
+        profiles: items,
+      });
+    }
+  }
+
+  const ungrouped = list.filter((p) => !p.groupId || !knownGroupIds.has(p.groupId));
+  if (ungrouped.length > 0) {
+    sections.push({
+      id: '__ungrouped__',
+      name: 'Ungrouped',
+      color: '#64748b',
+      profiles: ungrouped,
+    });
+  }
+
+  return sections;
 });
 
 function visibleDatabases(p: ConnectionProfile) {
@@ -487,7 +522,27 @@ async function confirmDeleteNow() {
         <p class="text-[11px]">Add MySQL, MariaDB, PostgreSQL, or SQLite to begin.</p>
       </div>
 
-      <div v-for="prof in filteredProfiles" :key="prof.id" class="rounded-lg">
+      <div v-for="grp in groupedProfiles" :key="grp.id" class="space-y-0.5 pt-1 first:pt-0">
+        <button
+          type="button"
+          class="w-full flex items-center justify-between px-2 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+          @click="collapsedGroups[grp.id] = !collapsedGroups[grp.id]"
+        >
+          <span class="flex items-center gap-1.5 min-w-0">
+            <component
+              :is="!collapsedGroups[grp.id] || searchTerm ? ChevronDown : ChevronRight"
+              class="w-3 h-3 shrink-0"
+            />
+            <Folder class="w-3 h-3 shrink-0" :style="{ color: grp.color }" />
+            <span class="truncate">{{ grp.name }}</span>
+          </span>
+          <span class="px-1.5 py-0.2 rounded-full bg-slate-200 dark:bg-slate-800 text-[9px] font-semibold">
+            {{ grp.profiles.length }}
+          </span>
+        </button>
+
+        <div v-if="!collapsedGroups[grp.id] || searchTerm" class="space-y-0.5">
+          <div v-for="prof in grp.profiles" :key="prof.id" class="rounded-lg">
         <!-- Connection Row -->
         <div
           class="group flex items-center justify-between px-2 py-1.5 rounded-md cursor-pointer transition border"
@@ -546,18 +601,6 @@ async function confirmDeleteNow() {
             class="hidden group-hover:flex items-center gap-0.5 shrink-0"
             @click.stop
           >
-            <button
-              v-if="sessionForProfile(prof.id)"
-              type="button"
-              title="Refresh Metadata"
-              class="p-1 rounded hover:bg-slate-300/60 dark:hover:bg-slate-700"
-              @click="refreshSessionExplorer(sessionForProfile(prof.id)!)"
-            >
-              <RefreshCw
-                class="w-3 h-3"
-                :class="loadingNode[sessionForProfile(prof.id)!.sessionId] ? 'animate-spin text-blue-500' : ''"
-              />
-            </button>
             <button
               v-if="sessionForProfile(prof.id)"
               type="button"
@@ -912,6 +955,8 @@ async function confirmDeleteNow() {
                 </template>
               </template>
             </div>
+          </div>
+        </div>
           </div>
         </div>
       </div>

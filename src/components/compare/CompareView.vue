@@ -30,7 +30,6 @@ import type {
   DataRowDiff,
   SchemaCompareResult,
   SchemaDiffItem,
-  SyncExecutionResult,
   WorkspaceTab,
 } from '@/types/database';
 
@@ -77,20 +76,23 @@ const dataFilter = ref<'all' | CompareStatus>('all');
 
 
 // Results
+type StagedSyncAction = 'none' | 'apply_a_to_b' | 'apply_b_to_a';
+
 const schemaResult = ref<SchemaCompareResult | null>(null);
 const statusFilter = ref<'all' | CompareStatus>('all');
 const selectedSchemaItem = ref<SchemaDiffItem | null>(null);
 const checkedObjects = reactive<Record<string, boolean>>({});
+const stagedSchemaActions = reactive<Record<string, StagedSyncAction>>({});
 
 const dataResult = ref<DataCompareResult | null>(null);
 const checkedRows = reactive<Record<string, boolean>>({});
+const stagedRowActions = reactive<Record<string, StagedSyncAction>>({});
 
 // Synchronization modal
-const syncDirection = ref<'s2t' | 't2s'>('s2t');
 const syncModalOpen = ref(false);
 const syncUseTx = ref(true);
 const syncApproved = ref(false);
-const syncExecResult = ref<SyncExecutionResult | null>(null);
+const syncExecLogs = ref<{ side: 'A' | 'B'; index: number; success: boolean; message: string }[]>([]);
 
 // Saved Compare Profiles
 const profiles = ref<CompareProfile[]>([]);
@@ -175,7 +177,7 @@ async function runComparison() {
   }
 
   comparing.value = true;
-  syncExecResult.value = null;
+  syncExecLogs.value = [];
   try {
     if (mode.value === 'schema') {
       const res = await backendApi.runSchemaCompare({
@@ -197,11 +199,7 @@ async function runComparison() {
       });
       schemaResult.value = res;
       Object.keys(checkedObjects).forEach((k) => delete checkedObjects[k]);
-      res.items.forEach((it) => {
-        if (it.status !== 'same' && it.status !== 'unsupported') {
-          checkedObjects[`${it.objectKind}::${it.objectName}`] = true;
-        }
-      });
+      Object.keys(stagedSchemaActions).forEach((k) => delete stagedSchemaActions[k]);
       selectedSchemaItem.value =
         res.items.find((i) => i.status !== 'same') ?? res.items[0] ?? null;
     } else {
@@ -236,10 +234,8 @@ async function runComparison() {
       });
       dataResult.value = res;
       Object.keys(checkedRows).forEach((k) => delete checkedRows[k]);
+      Object.keys(stagedRowActions).forEach((k) => delete stagedRowActions[k]);
       dataFilter.value = 'all';
-      res.rowDiffs.forEach((rd, i) => {
-        checkedRows[String(i)] = rd.status !== 'same';
-      });
     }
   } catch (e) {
     const err = normalizeAppError(e);
@@ -285,53 +281,172 @@ const ddlDiffLines = computed(() => {
   return rows;
 });
 
-const generatedSyncStatements = computed<string[]>(() => {
+const selectedRowCount = computed(() =>
+  Object.values(checkedRows).filter(Boolean).length,
+);
+
+const selectedSchemaCount = computed(() =>
+  Object.values(checkedObjects).filter(Boolean).length,
+);
+
+function stageSelectedRows(action: StagedSyncAction) {
+  if (!dataResult.value) return;
+  let count = 0;
+  dataResult.value.rowDiffs.forEach((rd, i) => {
+    if (rd.status === 'same') return;
+    const key = String(i);
+    if (!checkedRows[key]) return;
+    if (action === 'none') {
+      delete stagedRowActions[key];
+    } else {
+      stagedRowActions[key] = action;
+    }
+    count++;
+  });
+  if (count === 0) {
+    toasts.push({ kind: 'info', title: 'Select at least one differing row first' });
+  }
+}
+
+function cycleRowAction(rowIndex: number) {
+  const key = String(rowIndex);
+  const cur = stagedRowActions[key] ?? 'none';
+  if (cur === 'none') stagedRowActions[key] = 'apply_a_to_b';
+  else if (cur === 'apply_a_to_b') stagedRowActions[key] = 'apply_b_to_a';
+  else delete stagedRowActions[key];
+}
+
+function stageSelectedSchemaObjects(action: StagedSyncAction) {
+  if (!schemaResult.value) return;
+  let count = 0;
+  for (const it of schemaResult.value.items) {
+    if (it.status === 'same' || it.status === 'unsupported') continue;
+    const key = `${it.objectKind}::${it.objectName}`;
+    if (!checkedObjects[key]) continue;
+    if (action === 'none') {
+      delete stagedSchemaActions[key];
+    } else {
+      stagedSchemaActions[key] = action;
+    }
+    count++;
+  }
+  if (count === 0) {
+    toasts.push({ kind: 'info', title: 'Select at least one differing object first' });
+  }
+}
+
+function clearAllStagedActions() {
+  if (mode.value === 'schema') {
+    Object.keys(stagedSchemaActions).forEach((k) => delete stagedSchemaActions[k]);
+  } else {
+    Object.keys(stagedRowActions).forEach((k) => delete stagedRowActions[k]);
+  }
+}
+
+function rowActionLabel(action: StagedSyncAction | undefined, status: CompareStatus): string {
+  if (!action || action === 'none') return '—';
+  if (action === 'apply_a_to_b') {
+    if (status === 'only_in_source') return 'Insert → B';
+    if (status === 'only_in_target') return 'Delete in B';
+    return 'Update → B';
+  }
+  if (status === 'only_in_target') return 'Insert → A';
+  if (status === 'only_in_source') return 'Delete in A';
+  return 'Update → A';
+}
+
+const stagedStatementsToB = computed<string[]>(() => {
   const out: string[] = [];
   if (mode.value === 'schema' && schemaResult.value) {
     for (const item of schemaResult.value.items) {
-      if (!checkedObjects[`${item.objectKind}::${item.objectName}`]) continue;
-      const stmts =
-        syncDirection.value === 's2t'
-          ? item.syncSqlSourceToTarget
-          : item.syncSqlTargetToSource;
-      out.push(...stmts);
+      const key = `${item.objectKind}::${item.objectName}`;
+      if (stagedSchemaActions[key] === 'apply_a_to_b') {
+        out.push(...item.syncSqlSourceToTarget);
+      }
     }
   } else if (mode.value === 'data' && dataResult.value) {
     for (const [i, rd] of dataResult.value.rowDiffs.entries()) {
-      if (rd.status === 'same' || !checkedRows[String(i)]) continue;
-      out.push(
-        syncDirection.value === 's2t'
-          ? rd.syncSqlSourceToTarget
-          : rd.syncSqlTargetToSource,
-      );
+      if (rd.status === 'same') continue;
+      if (stagedRowActions[String(i)] === 'apply_a_to_b' && rd.syncSqlSourceToTarget.trim()) {
+        out.push(rd.syncSqlSourceToTarget);
+      }
     }
   }
   return out;
 });
 
-const syncHasDestructive = computed(() =>
-  generatedSyncStatements.value.some((s) => /\b(DROP|DELETE|TRUNCATE)\b/i.test(s)),
+const stagedStatementsToA = computed<string[]>(() => {
+  const out: string[] = [];
+  if (mode.value === 'schema' && schemaResult.value) {
+    for (const item of schemaResult.value.items) {
+      const key = `${item.objectKind}::${item.objectName}`;
+      if (stagedSchemaActions[key] === 'apply_b_to_a') {
+        out.push(...item.syncSqlTargetToSource);
+      }
+    }
+  } else if (mode.value === 'data' && dataResult.value) {
+    for (const [i, rd] of dataResult.value.rowDiffs.entries()) {
+      if (rd.status === 'same') continue;
+      if (stagedRowActions[String(i)] === 'apply_b_to_a' && rd.syncSqlTargetToSource.trim()) {
+        out.push(rd.syncSqlTargetToSource);
+      }
+    }
+  }
+  return out;
+});
+
+const totalStagedCount = computed(
+  () => stagedStatementsToB.value.length + stagedStatementsToA.value.length,
 );
 
-const syncTargetSummary = computed(() => {
-  const sid = syncDirection.value === 's2t' ? targetSessionId.value : sourceSessionId.value;
-  const db = syncDirection.value === 's2t' ? targetDatabase.value : sourceDatabase.value;
-  const sess = connStore.sessions.find((s) => s.sessionId === sid);
+const syncHasDestructive = computed(() =>
+  [...stagedStatementsToB.value, ...stagedStatementsToA.value].some((s) =>
+    /\b(DROP|DELETE|TRUNCATE)\b/i.test(s),
+  ),
+);
+
+const sourceSummary = computed(() => {
+  const sess = connStore.sessions.find((s) => s.sessionId === sourceSessionId.value);
   return {
-    sessionId: sid,
+    sessionId: sourceSessionId.value,
     connectionName: sess?.profileName ?? 'Unknown Connection',
-    database: db || 'default',
+    database: sourceDatabase.value || 'default',
   };
 });
 
-function openSyncGenerator(dir: 's2t' | 't2s') {
-  syncDirection.value = dir;
+const targetSummary = computed(() => {
+  const sess = connStore.sessions.find((s) => s.sessionId === targetSessionId.value);
+  return {
+    sessionId: targetSessionId.value,
+    connectionName: sess?.profileName ?? 'Unknown Connection',
+    database: targetDatabase.value || 'default',
+  };
+});
+
+function combinedSyncScript(): string {
+  const parts: string[] = [];
+  if (stagedStatementsToB.value.length > 0) {
+    parts.push(
+      `-- === Apply to Target (B): ${targetSummary.value.connectionName} / ${targetSummary.value.database} ===\n\n` +
+        stagedStatementsToB.value.join('\n\n'),
+    );
+  }
+  if (stagedStatementsToA.value.length > 0) {
+    parts.push(
+      `-- === Apply to Source (A): ${sourceSummary.value.connectionName} / ${sourceSummary.value.database} ===\n\n` +
+        stagedStatementsToA.value.join('\n\n'),
+    );
+  }
+  return parts.join('\n\n');
+}
+
+function openExecuteModal() {
   syncApproved.value = false;
-  syncExecResult.value = null;
-  if (generatedSyncStatements.value.length === 0) {
+  syncExecLogs.value = [];
+  if (totalStagedCount.value === 0) {
     toasts.push({
       kind: 'info',
-      title: 'Select at least one differing object/row to generate synchronization SQL',
+      title: 'Stage at least one change first (select rows → Apply A → B or Apply B → A)',
     });
     return;
   }
@@ -339,9 +454,9 @@ function openSyncGenerator(dir: 's2t' | 't2s') {
 }
 
 async function saveSyncScriptFile() {
-  const script = generatedSyncStatements.value.join('\n\n');
+  const script = combinedSyncScript();
   const saved = await saveTextContentDialog({
-    defaultFileName: `sync_${syncTargetSummary.value.database}.sql`,
+    defaultFileName: `sync_${targetSummary.value.database}.sql`,
     extension: 'sql',
     content: script,
   });
@@ -351,17 +466,18 @@ async function saveSyncScriptFile() {
 }
 
 function openSyncInSqlEditor() {
+  const primary = stagedStatementsToB.value.length > 0 ? targetSummary.value : sourceSummary.value;
   workspaceStore.newSqlTab({
-    title: `Sync → ${syncTargetSummary.value.database}`,
-    sql: generatedSyncStatements.value.join('\n\n'),
-    sessionId: syncTargetSummary.value.sessionId,
-    database: syncTargetSummary.value.database,
+    title: `Sync → ${primary.database}`,
+    sql: combinedSyncScript(),
+    sessionId: primary.sessionId,
+    database: primary.database,
   });
   syncModalOpen.value = false;
 }
 
-function backupTargetBeforeSync() {
-  const target = syncTargetSummary.value;
+function backupSideBeforeSync(side: 'A' | 'B') {
+  const target = side === 'B' ? targetSummary.value : sourceSummary.value;
   workspaceStore.openBackupTab(target.sessionId, target.connectionName, target.database);
   syncModalOpen.value = false;
 }
@@ -370,25 +486,54 @@ async function executeSyncNow() {
   if (!syncApproved.value) {
     toasts.push({
       kind: 'warning',
-      title: 'Please check the approval confirmation box before executing synchronization',
+      title: 'Please check the approval confirmation box before executing changes',
     });
     return;
   }
   syncing.value = true;
+  syncExecLogs.value = [];
+  let totalExecuted = 0;
+  let totalMs = 0;
+  let allSucceeded = true;
+
   try {
-    const res = await backendApi.executeSyncSql({
-      targetSessionId: syncTargetSummary.value.sessionId,
-      targetDatabase: syncTargetSummary.value.database || null,
-      statements: generatedSyncStatements.value,
-      useTransaction: syncUseTx.value,
-      confirmedApproval: true,
-    });
-    syncExecResult.value = res;
+    if (stagedStatementsToB.value.length > 0) {
+      const resB = await backendApi.executeSyncSql({
+        targetSessionId: targetSummary.value.sessionId,
+        targetDatabase: targetSummary.value.database || null,
+        statements: stagedStatementsToB.value,
+        useTransaction: syncUseTx.value,
+        confirmedApproval: true,
+      });
+      totalExecuted += resB.statementsExecuted;
+      totalMs += resB.durationMs;
+      if (!resB.succeeded) allSucceeded = false;
+      resB.logs.forEach((l) => syncExecLogs.value.push({ side: 'B', ...l }));
+    }
+
+    if (stagedStatementsToA.value.length > 0) {
+      const resA = await backendApi.executeSyncSql({
+        targetSessionId: sourceSummary.value.sessionId,
+        targetDatabase: sourceSummary.value.database || null,
+        statements: stagedStatementsToA.value,
+        useTransaction: syncUseTx.value,
+        confirmedApproval: true,
+      });
+      totalExecuted += resA.statementsExecuted;
+      totalMs += resA.durationMs;
+      if (!resA.succeeded) allSucceeded = false;
+      resA.logs.forEach((l) => syncExecLogs.value.push({ side: 'A', ...l }));
+    }
+
+    if (allSucceeded) {
+      clearAllStagedActions();
+    }
+
     toasts.push({
-      kind: res.succeeded ? 'success' : 'error',
-      title: res.succeeded
-        ? `Synchronized ${res.statementsExecuted} statement(s) in ${res.durationMs} ms`
-        : 'Synchronization encountered an error (rolled back if transactional)',
+      kind: allSucceeded ? 'success' : 'error',
+      title: allSucceeded
+        ? `Executed ${totalExecuted} statement(s) in ${totalMs} ms`
+        : 'Execution encountered an error (rolled back if transactional)',
     });
   } catch (e) {
     const err = normalizeAppError(e);
@@ -453,6 +598,57 @@ const dataFilterChips = computed(() => {
   ];
 });
 
+const syncableVisibleRows = computed(() =>
+  filteredDataRows.value.filter(([, rd]) => rd.status !== 'same'),
+);
+
+const allVisibleChecked = computed(
+  () =>
+    syncableVisibleRows.value.length > 0 &&
+    syncableVisibleRows.value.every(([ri]) => !!checkedRows[String(ri)]),
+);
+
+const someVisibleChecked = computed(
+  () =>
+    syncableVisibleRows.value.some(([ri]) => !!checkedRows[String(ri)]) &&
+    !allVisibleChecked.value,
+);
+
+function toggleAllVisibleRows(checked: boolean) {
+  for (const [ri] of syncableVisibleRows.value) {
+    checkedRows[String(ri)] = checked;
+  }
+}
+
+function statusBoxClass(st: CompareStatus, side: 'a' | 'b'): string {
+  const green =
+    'bg-emerald-500/20 border-emerald-500/60 text-emerald-600 dark:text-emerald-400';
+  const yellow =
+    'bg-amber-500/20 border-amber-500/60 text-amber-600 dark:text-amber-400';
+  const missing =
+    'bg-slate-400/20 dark:bg-slate-600/30 border-slate-400/40 dark:border-slate-600/50 text-slate-400 dark:text-slate-500 opacity-80';
+  if (st === 'same') return green;
+  if (st === 'different') return yellow;
+  if (st === 'only_in_source') return side === 'a' ? green : missing;
+  if (st === 'only_in_target') return side === 'b' ? green : missing;
+  return missing;
+}
+
+function statusTooltip(st: CompareStatus): string {
+  switch (st) {
+    case 'same':
+      return 'Identical in Source (A) and Target (B)';
+    case 'different':
+      return 'Different values between Source (A) and Target (B)';
+    case 'only_in_source':
+      return 'Exists only in Source (A) — missing in Target (B)';
+    case 'only_in_target':
+      return 'Exists only in Target (B) — missing in Source (A)';
+    case 'unsupported':
+      return 'Unsupported';
+  }
+}
+
 function statusBadgeClass(st: CompareStatus): string {
   switch (st) {
     case 'same':
@@ -516,20 +712,20 @@ function statusBadgeClass(st: CompareStatus): string {
 
       <div class="flex items-center gap-2">
         <button
-          v-if="schemaResult || dataResult"
+          v-if="(mode === 'schema' && schemaResult) || (mode === 'data' && dataResult)"
           type="button"
-          class="px-3 py-1.5 rounded-lg border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 font-semibold inline-flex items-center gap-1"
-          @click="openSyncGenerator('s2t')"
+          :disabled="totalStagedCount === 0"
+          class="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition"
+          :class="
+            totalStagedCount > 0
+              ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm'
+              : 'border border-slate-300 dark:border-slate-700 text-slate-400 opacity-60 cursor-not-allowed'
+          "
+          title="Review and execute all staged changes"
+          @click="openExecuteModal"
         >
-          Sync Source → Target
-        </button>
-        <button
-          v-if="schemaResult || dataResult"
-          type="button"
-          class="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 font-semibold inline-flex items-center gap-1"
-          @click="openSyncGenerator('t2s')"
-        >
-          Sync Target → Source
+          <Play class="w-3.5 h-3.5" />
+          Execute Changes ({{ totalStagedCount }})
         </button>
         <button
           type="button"
@@ -784,6 +980,36 @@ function statusBadgeClass(st: CompareStatus): string {
               </button>
             </div>
 
+            <div class="p-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-surface-900/70 flex flex-wrap items-center gap-1 text-[10px]">
+              <span class="text-slate-400 mr-1">{{ selectedSchemaCount }} sel:</span>
+              <button
+                type="button"
+                :disabled="selectedSchemaCount === 0"
+                class="px-2 py-0.5 rounded border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 disabled:opacity-40 font-semibold"
+                title="Stage selected objects: make Target (B) match Source (A)"
+                @click="stageSelectedSchemaObjects('apply_a_to_b')"
+              >
+                Apply A → B
+              </button>
+              <button
+                type="button"
+                :disabled="selectedSchemaCount === 0"
+                class="px-2 py-0.5 rounded border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 disabled:opacity-40 font-semibold"
+                title="Stage selected objects: make Source (A) match Target (B)"
+                @click="stageSelectedSchemaObjects('apply_b_to_a')"
+              >
+                Apply B → A
+              </button>
+              <button
+                type="button"
+                :disabled="selectedSchemaCount === 0"
+                class="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-slate-400 hover:text-slate-200 disabled:opacity-40"
+                @click="stageSelectedSchemaObjects('none')"
+              >
+                Clear
+              </button>
+            </div>
+
             <div class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
               <div
                 v-for="it in filteredSchemaItems"
@@ -812,6 +1038,18 @@ function statusBadgeClass(st: CompareStatus): string {
                 </div>
 
                 <div class="flex items-center gap-1 shrink-0">
+                  <span
+                    v-if="stagedSchemaActions[`${it.objectKind}::${it.objectName}`] === 'apply_a_to_b'"
+                    class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-bold text-[9px]"
+                  >
+                    A→B
+                  </span>
+                  <span
+                    v-else-if="stagedSchemaActions[`${it.objectKind}::${it.objectName}`] === 'apply_b_to_a'"
+                    class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 font-bold text-[9px]"
+                  >
+                    B→A
+                  </span>
                   <AlertTriangle
                     v-if="it.hasDestructiveChange"
                     title="Includes DROP operation in sync"
@@ -914,14 +1152,59 @@ function statusBadgeClass(st: CompareStatus): string {
           <div v-if="dataResult.notes.length" class="px-4 py-1.5 border-b border-sky-500/30 bg-sky-500/10 text-sky-400 text-[11px] space-y-0.5">
             <div v-for="(n, ni) in dataResult.notes" :key="ni">{{ n }}</div>
           </div>
-          <div class="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-[11px]">
-            <button
-              v-for="f in dataFilterChips"
-              :key="f.id"
-              class="px-2 py-0.5 rounded border"
-              :class="dataFilter === f.id ? 'bg-brand-500/20 border-brand-500 text-brand-400' : 'border-slate-300 dark:border-slate-700 text-slate-400'"
-              @click="dataFilter = f.id"
-            >{{ f.label }} ({{ f.count }})</button>
+          <div class="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <button
+                v-for="f in dataFilterChips"
+                :key="f.id"
+                class="px-2 py-0.5 rounded border"
+                :class="dataFilter === f.id ? 'bg-brand-500/20 border-brand-500 text-brand-400' : 'border-slate-300 dark:border-slate-700 text-slate-400'"
+                @click="dataFilter = f.id"
+              >{{ f.label }} ({{ f.count }})</button>
+            </div>
+
+            <!-- Stage 1 Action Bar: Select rows -> Assign Action -> Stage 2 Execute -->
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="text-slate-400 font-mono text-[10px] mr-1">
+                {{ selectedRowCount }} selected
+              </span>
+              <button
+                type="button"
+                :disabled="selectedRowCount === 0"
+                class="px-2.5 py-1 rounded border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 disabled:opacity-40 disabled:cursor-not-allowed font-semibold"
+                title="Stage selected rows: make Target (B) match Source (A)"
+                @click="stageSelectedRows('apply_a_to_b')"
+              >
+                Apply A → B
+              </button>
+              <button
+                type="button"
+                :disabled="selectedRowCount === 0"
+                class="px-2.5 py-1 rounded border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 disabled:opacity-40 disabled:cursor-not-allowed font-semibold"
+                title="Stage selected rows: make Source (A) match Target (B)"
+                @click="stageSelectedRows('apply_b_to_a')"
+              >
+                Apply B → A
+              </button>
+              <button
+                type="button"
+                :disabled="selectedRowCount === 0"
+                class="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-200/50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed"
+                title="Clear staged action from selected rows"
+                @click="stageSelectedRows('none')"
+              >
+                Clear Action
+              </button>
+              <button
+                v-if="totalStagedCount > 0"
+                type="button"
+                class="px-2 py-1 rounded border border-rose-500/40 text-rose-500 hover:bg-rose-500/10"
+                title="Reset all staged actions"
+                @click="clearAllStagedActions"
+              >
+                Reset All ({{ totalStagedCount }})
+              </button>
+            </div>
           </div>
 
           <div v-if="filteredDataRows.length === 0" class="flex-1 flex items-center justify-center text-emerald-500 font-semibold gap-2">
@@ -933,8 +1216,18 @@ function statusBadgeClass(st: CompareStatus): string {
             <table class="w-full border-collapse font-mono text-[11px]">
               <thead class="sticky top-0 bg-slate-100 dark:bg-surface-850 border-b border-slate-200 dark:border-slate-700">
                 <tr>
-                  <th class="py-2 px-2.5 w-8">Sync</th>
-                  <th class="py-2 px-2.5 text-left">Status</th>
+                  <th class="py-2 px-2.5 w-10 text-center" title="Check / Uncheck all visible syncable rows">
+                    <input
+                      type="checkbox"
+                      class="rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      :checked="allVisibleChecked"
+                      :indeterminate.prop="someVisibleChecked"
+                      :disabled="syncableVisibleRows.length === 0"
+                      @change="toggleAllVisibleRows(($event.target as HTMLInputElement).checked)"
+                    />
+                  </th>
+                  <th class="py-2 px-2.5 text-left whitespace-nowrap" title="A = Source, B = Target">Status (A/B)</th>
+                  <th class="py-2 px-2.5 text-left whitespace-nowrap" title="Staged action (click pill to cycle)">Action</th>
                   <th
                     v-for="col in dataResult.columns"
                     :key="col"
@@ -952,16 +1245,41 @@ function statusBadgeClass(st: CompareStatus): string {
                   :class="{
                     'bg-emerald-500/5': rd.status === 'only_in_source',
                     'bg-rose-500/5': rd.status === 'only_in_target',
-                    'opacity-60': rd.status === 'same',
                   }"
                 >
                   <td class="py-1.5 px-2.5 text-center">
-                    <input v-if="rd.status !== 'same'" v-model="checkedRows[String(ri)]" type="checkbox" class="rounded" />
+                    <input v-if="rd.status !== 'same'" v-model="checkedRows[String(ri)]" type="checkbox" class="rounded cursor-pointer" />
+                  </td>
+                  <td class="py-1.5 px-2.5 whitespace-nowrap" :title="statusTooltip(rd.status)">
+                    <div class="inline-flex items-center gap-1 select-none">
+                      <span
+                        class="inline-flex items-center justify-center w-5 h-5 rounded border font-bold text-[10px]"
+                        :class="statusBoxClass(rd.status, 'a')"
+                      >A</span>
+                      <span
+                        class="inline-flex items-center justify-center w-5 h-5 rounded border font-bold text-[10px]"
+                        :class="statusBoxClass(rd.status, 'b')"
+                      >B</span>
+                    </div>
                   </td>
                   <td class="py-1.5 px-2.5 whitespace-nowrap">
-                    <span class="px-1.5 py-0.5 rounded font-bold uppercase text-[9px]" :class="statusBadgeClass(rd.status)">
-                      {{ rd.status.replaceAll('_', ' ') }}
-                    </span>
+                    <button
+                      v-if="rd.status !== 'same'"
+                      type="button"
+                      class="px-2 py-0.5 rounded border text-[10px] font-semibold transition cursor-pointer"
+                      :class="
+                        stagedRowActions[String(ri)] === 'apply_a_to_b'
+                          ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-500 dark:text-emerald-400'
+                          : stagedRowActions[String(ri)] === 'apply_b_to_a'
+                            ? 'bg-amber-500/20 border-amber-500/60 text-amber-600 dark:text-amber-400'
+                            : 'border-dashed border-slate-400/50 text-slate-400 hover:border-slate-300'
+                      "
+                      title="Click to cycle staged action (None → Apply A → B → Apply B → A)"
+                      @click="cycleRowAction(ri)"
+                    >
+                      {{ rowActionLabel(stagedRowActions[String(ri)], rd.status) }}
+                    </button>
+                    <span v-else class="text-slate-500">—</span>
                   </td>
                   <td
                     v-for="(col, cIdx) in dataResult.columns"
@@ -995,30 +1313,67 @@ function statusBadgeClass(st: CompareStatus): string {
         <div class="flex items-center justify-between">
           <h3 class="text-sm font-bold flex items-center gap-2">
             <Code2 class="w-4 h-4 text-blue-500" />
-            Synchronization SQL Review & Approval
+            Staged Changes — SQL Review & Approval
           </h3>
-          <span class="px-2.5 py-0.5 rounded-full bg-blue-500/15 text-blue-500 font-bold text-[11px]">
-            {{ syncDirection === 's2t' ? 'SOURCE → TARGET' : 'TARGET → SOURCE' }}
-          </span>
+          <div class="flex items-center gap-1.5 text-[11px] font-bold">
+            <span
+              v-if="stagedStatementsToB.length > 0"
+              class="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500"
+            >
+              A → B ({{ stagedStatementsToB.length }})
+            </span>
+            <span
+              v-if="stagedStatementsToA.length > 0"
+              class="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-500"
+            >
+              B → A ({{ stagedStatementsToA.length }})
+            </span>
+          </div>
         </div>
 
         <!-- Target Identification & Backup Reminder -->
-        <div class="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-surface-850 flex items-center justify-between gap-3">
-          <div>
-            <div class="text-slate-400 text-[11px]">Changes will be applied to:</div>
-            <div class="font-semibold">
-              {{ syncTargetSummary.connectionName }} · <code class="text-sky-500">{{ syncTargetSummary.database }}</code>
+        <div class="space-y-2">
+          <div
+            v-if="stagedStatementsToB.length > 0"
+            class="p-2.5 rounded-lg border border-emerald-500/30 bg-slate-50 dark:bg-surface-850 flex items-center justify-between gap-3"
+          >
+            <div>
+              <div class="text-slate-400 text-[11px]">Apply to Target (B) — {{ stagedStatementsToB.length }} statement(s):</div>
+              <div class="font-semibold">
+                {{ targetSummary.connectionName }} · <code class="text-sky-500">{{ targetSummary.database }}</code>
+              </div>
             </div>
+
+            <button
+              type="button"
+              class="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 font-semibold inline-flex items-center gap-1.5 shrink-0"
+              @click="backupSideBeforeSync('B')"
+            >
+              <Archive class="w-3.5 h-3.5" />
+              Backup B First
+            </button>
           </div>
 
-          <button
-            type="button"
-            class="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 font-semibold inline-flex items-center gap-1.5 shrink-0"
-            @click="backupTargetBeforeSync"
+          <div
+            v-if="stagedStatementsToA.length > 0"
+            class="p-2.5 rounded-lg border border-amber-500/30 bg-slate-50 dark:bg-surface-850 flex items-center justify-between gap-3"
           >
-            <Archive class="w-3.5 h-3.5" />
-            Backup Target First
-          </button>
+            <div>
+              <div class="text-slate-400 text-[11px]">Apply to Source (A) — {{ stagedStatementsToA.length }} statement(s):</div>
+              <div class="font-semibold">
+                {{ sourceSummary.connectionName }} · <code class="text-sky-500">{{ sourceSummary.database }}</code>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              class="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 font-semibold inline-flex items-center gap-1.5 shrink-0"
+              @click="backupSideBeforeSync('A')"
+            >
+              <Archive class="w-3.5 h-3.5" />
+              Backup A First
+            </button>
+          </div>
         </div>
 
         <div
@@ -1029,15 +1384,15 @@ function statusBadgeClass(st: CompareStatus): string {
           Warning: This synchronization script contains DROP or DELETE operations!
         </div>
 
-        <pre class="p-3.5 rounded-xl bg-slate-950 text-emerald-300 font-mono text-[11px] overflow-auto flex-1 min-h-[160px]">{{ generatedSyncStatements.join('\n\n') }}</pre>
+        <pre class="p-3.5 rounded-xl bg-slate-950 text-emerald-300 font-mono text-[11px] overflow-auto flex-1 min-h-[160px]">{{ combinedSyncScript() }}</pre>
 
-        <div v-if="syncExecResult" class="p-3 rounded-lg border border-slate-200 dark:border-slate-700 max-h-36 overflow-auto font-mono text-[11px] space-y-1">
+        <div v-if="syncExecLogs.length > 0" class="p-3 rounded-lg border border-slate-200 dark:border-slate-700 max-h-36 overflow-auto font-mono text-[11px] space-y-1">
           <div
-            v-for="l in syncExecResult.logs"
-            :key="l.index"
+            v-for="(l, li) in syncExecLogs"
+            :key="li"
             :class="l.success ? 'text-emerald-500' : 'text-rose-500'"
           >
-            [#{{ l.index }}] {{ l.success ? 'OK' : 'ERR' }} — {{ l.message }}
+            [{{ l.side }} #{{ l.index }}] {{ l.success ? 'OK' : 'ERR' }} — {{ l.message }}
           </div>
         </div>
 
@@ -1049,7 +1404,7 @@ function statusBadgeClass(st: CompareStatus): string {
             </label>
             <label class="flex items-center gap-2 cursor-pointer font-semibold text-blue-600 dark:text-blue-400">
               <input v-model="syncApproved" type="checkbox" class="rounded" />
-              <span>I have reviewed the generated SQL and approve applying it to {{ syncTargetSummary.database }}</span>
+              <span>I have reviewed the generated SQL and approve executing all {{ totalStagedCount }} staged change(s)</span>
             </label>
           </div>
 
@@ -1078,13 +1433,13 @@ function statusBadgeClass(st: CompareStatus): string {
             </button>
             <button
               type="button"
-              :disabled="syncing"
+              :disabled="syncing || totalStagedCount === 0"
               class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
               @click="executeSyncNow"
             >
               <Loader2 v-if="syncing" class="w-3.5 h-3.5 animate-spin" />
               <Check v-else class="w-3.5 h-3.5" />
-              {{ syncing ? 'Synchronizing…' : 'Execute Sync' }}
+              {{ syncing ? 'Executing…' : 'Execute All Changes' }}
             </button>
           </div>
         </div>

@@ -1,25 +1,27 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   Activity,
   Archive,
   ArrowLeftRight,
   Check,
+  ChevronDown,
   Database,
   Download,
   FolderOpen,
   GitCompare,
+  Layers,
   Loader2,
   Moon,
   Network,
   Play,
+  Plus,
   RotateCcw,
   Settings,
   Shield,
   ShieldCheck,
   Sun,
   Upload,
-  Wrench,
 } from 'lucide-vue-next';
 import { backendApi, normalizeAppError } from '@/services/api';
 import { useActivityStore } from '@/stores/activityStore';
@@ -41,6 +43,29 @@ const settingsStore = useSettingsStore();
 const toasts = useToastStore();
 
 const txBusy = ref(false);
+const toolsMenuOpen = ref(false);
+const toolsMenuRef = ref<HTMLElement | null>(null);
+
+function handleDocumentClick(e: MouseEvent) {
+  if (!toolsMenuOpen.value) return;
+  if (toolsMenuRef.value && !toolsMenuRef.value.contains(e.target as Node)) {
+    toolsMenuOpen.value = false;
+  }
+}
+
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') toolsMenuOpen.value = false;
+}
+
+onMounted(() => {
+  document.addEventListener('click', handleDocumentClick);
+  document.addEventListener('keydown', handleKeydown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', handleDocumentClick);
+  document.removeEventListener('keydown', handleKeydown);
+});
 
 const activeDatabases = computed(() => {
   if (!connStore.activeSessionId) return [];
@@ -134,7 +159,7 @@ async function handleRollbackTx() {
         <button
           type="button"
           title="Visual Create Table Designer"
-          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
+          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
           @click="
             workspaceStore.openTableDesignerTab(connStore.activeSession.sessionId, {
               database: connStore.activeDatabase,
@@ -142,77 +167,17 @@ async function handleRollbackTx() {
             })
           "
         >
-          <Wrench class="w-3.5 h-3.5 text-amber-500" />
-          New Table
-        </button>
-
-        <button
-          type="button"
-          title="Entity-Relationship Diagram (ERD)"
-          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
-          @click="
-            workspaceStore.openErdTab(
-              connStore.activeSession.sessionId,
-              connStore.activeDatabase,
-              connStore.activeSchema,
-            )
-          "
-        >
-          <Network class="w-3.5 h-3.5 text-cyan-500" />
-          ERD
-        </button>
-
-        <button
-          type="button"
-          title="Server Process Monitor & Storage Metrics"
-          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
-          @click="
-            workspaceStore.openMonitoringTab(
-              connStore.activeSession.sessionId,
-              connStore.activeSession.profileName,
-              connStore.activeDatabase,
-            )
-          "
-        >
-          <Activity class="w-3.5 h-3.5 text-purple-400" />
-          Monitor
-        </button>
-
-        <button
-          v-if="connStore.activeSession.capabilities.supportsUsersRoles"
-          type="button"
-          title="Database Users, Roles & Permissions"
-          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
-          @click="
-            workspaceStore.openUsersTab(
-              connStore.activeSession.sessionId,
-              connStore.activeSession.profileName,
-              connStore.activeDatabase,
-            )
-          "
-        >
-          <Shield class="w-3.5 h-3.5 text-rose-400" />
-          Users
+          <Plus class="w-3.5 h-3.5 text-amber-500" />
+          Table
         </button>
       </template>
     </div>
 
-    <!-- Center Transaction Controls -->
+    <!-- Center Active Transaction Controls (only visible when TX is active) -->
     <div
-      v-if="connStore.activeSession?.capabilities.supportsTransactions"
+      v-if="connStore.activeSession?.capabilities.supportsTransactions && connStore.activeSession.inTransaction"
       class="flex items-center gap-1.5 text-xs"
     >
-      <button
-        v-if="!connStore.activeSession.inTransaction"
-        type="button"
-        class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
-        title="Start Manual Transaction"
-        @click="handleBeginTx"
-      >
-        <Play class="w-3 h-3 text-amber-500" />
-        Begin Tx
-      </button>
-      <template v-else>
         <span class="px-2 py-1 rounded-md bg-amber-500/15 text-amber-500 font-semibold text-[11px]">
           TX ACTIVE
         </span>
@@ -232,7 +197,6 @@ async function handleRollbackTx() {
           <RotateCcw class="w-3.5 h-3.5" />
           Rollback
         </button>
-      </template>
     </div>
 
     <!-- Right Utilities + Live Activity Pill -->
@@ -323,6 +287,93 @@ async function handleRollbackTx() {
         <ArrowLeftRight class="w-3.5 h-3.5 text-teal-500" />
         <span>Transfer</span>
       </button>
+
+      <!-- Grouped Tools Dropdown (ERD, Monitor, Users, Begin Tx) -->
+      <div v-if="connStore.activeSession" ref="toolsMenuRef" class="relative">
+        <button
+          type="button"
+          title="Tools (ERD, Monitor, Users, Transaction)"
+          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
+          @click.stop="toolsMenuOpen = !toolsMenuOpen"
+        >
+          <Layers class="w-3.5 h-3.5 text-cyan-500" />
+          Tools
+          <ChevronDown class="w-3 h-3 text-slate-400 transition-transform" :class="toolsMenuOpen ? 'rotate-180' : ''" />
+        </button>
+
+        <div
+          v-if="toolsMenuOpen"
+          class="absolute right-0 mt-1.5 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-xl py-1 z-50 text-xs"
+        >
+          <button
+            type="button"
+            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+            title="Entity-Relationship Diagram (ERD)"
+            @click="
+              toolsMenuOpen = false;
+              workspaceStore.openErdTab(
+                connStore.activeSession.sessionId,
+                connStore.activeDatabase,
+                connStore.activeSchema,
+              );
+            "
+          >
+            <Network class="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+            <span>ERD</span>
+          </button>
+
+          <button
+            type="button"
+            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+            title="Server Process Monitor & Storage Metrics"
+            @click="
+              toolsMenuOpen = false;
+              workspaceStore.openMonitoringTab(
+                connStore.activeSession.sessionId,
+                connStore.activeSession.profileName,
+                connStore.activeDatabase,
+              );
+            "
+          >
+            <Activity class="w-3.5 h-3.5 text-purple-400 shrink-0" />
+            <span>Monitor</span>
+          </button>
+
+          <button
+            v-if="connStore.activeSession.capabilities.supportsUsersRoles"
+            type="button"
+            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+            title="Database Users, Roles & Permissions"
+            @click="
+              toolsMenuOpen = false;
+              workspaceStore.openUsersTab(
+                connStore.activeSession.sessionId,
+                connStore.activeSession.profileName,
+                connStore.activeDatabase,
+              );
+            "
+          >
+            <Shield class="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span>Users</span>
+          </button>
+
+          <template v-if="connStore.activeSession.capabilities.supportsTransactions && !connStore.activeSession.inTransaction">
+            <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+            <button
+              type="button"
+              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+              title="Start Manual Transaction"
+              @click="
+                toolsMenuOpen = false;
+                handleBeginTx();
+              "
+            >
+              <Play class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>Begin Tx</span>
+            </button>
+          </template>
+        </div>
+      </div>
 
       <span
         v-if="connStore.activeSession?.server.readOnly"
