@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { pickLocalPathDialog } from '@/services/platform';
+import { pickLocalPathDialog, saveTextContentDialog } from '@/services/platform';
 import {
   CheckCircle2,
   Copy,
   Database,
+  Download,
   FolderOpen,
+  Globe,
   KeyRound,
   Loader2,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   X,
 } from 'lucide-vue-next';
@@ -21,6 +24,8 @@ import type {
   ConnectionInput,
   ConnectionProfile,
   DatabaseEngine,
+  GeneratedHttpTunnelScript,
+  HttpTunnelConfig,
   StructuredAppError,
 } from '@/types/database';
 
@@ -38,7 +43,9 @@ const activityStore = useActivityStore();
 const connStore = useConnectionStore();
 const toasts = useToastStore();
 
-const activeTab = ref<'general' | 'ssh' | 'ssl' | 'safety'>('general');
+const activeTab = ref<'general' | 'ssh' | 'http' | 'ssl' | 'safety'>('general');
+const generatedScript = ref<GeneratedHttpTunnelScript | null>(null);
+const generatingScript = ref(false);
 const testingDb = ref(false);
 const testingSsh = ref(false);
 const savingOnly = ref(false);
@@ -68,6 +75,18 @@ const testSuccessMsg = ref<string | null>(null);
 const testError = ref<StructuredAppError | null>(null);
 
 const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'];
+
+function defaultHttpTunnel(): HttpTunnelConfig {
+  return {
+    enabled: false,
+    url: '',
+    timeoutSecs: 30,
+    useSocket: false,
+    socketPath: '',
+    allowInsecureHttp: false,
+    verifyTls: true,
+  };
+}
 
 function defaultDraft(): ConnectionInput {
   return {
@@ -110,6 +129,8 @@ function defaultDraft(): ConnectionInput {
     sshPassword: '',
     sshPassphrase: '',
     jumpSecret: '',
+    httpTunnel: defaultHttpTunnel(),
+    httpTunnelSecret: '',
     options: {},
   };
 }
@@ -123,6 +144,7 @@ watch(
     if (!isOpen) return;
     testSuccessMsg.value = null;
     testError.value = null;
+    generatedScript.value = null;
     activeTab.value = 'general';
 
     if (prof) {
@@ -152,6 +174,8 @@ watch(
         sshPassword: '',
         sshPassphrase: '',
         jumpSecret: '',
+        httpTunnel: { ...defaultHttpTunnel(), ...(prof.httpTunnel ?? {}) },
+        httpTunnelSecret: '',
         options: { ...prof.options },
       });
       showJumpHost.value = Boolean(prof.ssh.jumpHost);
@@ -162,6 +186,54 @@ watch(
   },
   { immediate: true },
 );
+
+const supportsHttpTunnel = computed(() =>
+  ['mysql', 'mariadb', 'postgres', 'cockroachdb'].includes(form.engine),
+);
+
+function onToggleHttpTunnel() {
+  if (form.httpTunnel?.enabled) {
+    form.ssh.enabled = false;
+  }
+}
+
+async function handleGenerateTunnelScript() {
+  generatingScript.value = true;
+  try {
+    const res = await backendApi.generateHttpTunnelScript(
+      form.httpTunnelSecret?.trim() || null,
+    );
+    generatedScript.value = res;
+    form.httpTunnelSecret = res.secretHex;
+    toasts.push({
+      kind: 'success',
+      title: 'Generated hardened PHP tunnel script & 256-bit key',
+      detail: `Suggested filename: ${res.suggestedFilename}`,
+    });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    generatingScript.value = false;
+  }
+}
+
+async function copyTunnelScript() {
+  if (!generatedScript.value) return;
+  await navigator.clipboard.writeText(generatedScript.value.phpScript);
+  toasts.push({ kind: 'info', title: 'Copied PHP tunnel script to clipboard' });
+}
+
+async function saveTunnelScript() {
+  if (!generatedScript.value) return;
+  const saved = await saveTextContentDialog({
+    defaultFileName: generatedScript.value.suggestedFilename,
+    extension: 'php',
+    content: generatedScript.value.phpScript,
+  });
+  if (saved) {
+    toasts.push({ kind: 'success', title: 'Saved PHP tunnel script', detail: saved });
+  }
+}
 
 function onEngineChange(engine: DatabaseEngine) {
   form.engine = engine;
@@ -388,6 +460,20 @@ function copyErrorDetail() {
           <span
             v-if="form.ssh.enabled"
             class="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/20 text-emerald-500"
+          >ON</span>
+        </button>
+        <button
+          v-if="supportsHttpTunnel"
+          type="button"
+          class="py-2.5 border-b-2 transition flex items-center gap-1.5"
+          :class="activeTab === 'http' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+          @click="activeTab = 'http'"
+        >
+          <Globe class="w-3.5 h-3.5" />
+          HTTP Tunnel
+          <span
+            v-if="form.httpTunnel?.enabled"
+            class="px-1.5 py-0.2 rounded-full text-[10px] bg-violet-500/20 text-violet-500"
           >ON</span>
         </button>
         <button
@@ -735,6 +821,134 @@ function copyErrorDetail() {
                 <Terminal v-else class="w-3.5 h-3.5" />
                 Test SSH Tunnel Only
               </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- HTTP TUNNEL TAB -->
+        <template v-else-if="activeTab === 'http' && form.httpTunnel">
+          <div class="p-3 rounded-lg border border-violet-500/30 bg-violet-500/5 space-y-1 text-[11px]">
+            <div class="font-semibold text-violet-600 dark:text-violet-400 flex items-center gap-1.5">
+              <ShieldCheck class="w-3.5 h-3.5 shrink-0" />
+              Hardened Zero-Fingerprint HTTP Tunnel (MySQL / MariaDB / PostgreSQL)
+            </div>
+            <p class="text-slate-500 dark:text-slate-400">
+              End-to-end AES-256-GCM + HMAC-SHA256 + replay nonce protection + 5-failure IP lockout + silent 404 for scanners.
+            </p>
+          </div>
+
+          <label class="flex items-center gap-2 font-medium cursor-pointer">
+            <input
+              v-model="form.httpTunnel.enabled"
+              type="checkbox"
+              class="rounded"
+              @change="onToggleHttpTunnel"
+            />
+            <span>Use Hardened HTTP Tunneling (disables SSH Tunnel)</span>
+          </label>
+
+          <div v-if="form.httpTunnel.enabled" class="space-y-3 pt-1">
+            <div class="grid grid-cols-12 gap-3">
+              <div class="col-span-9">
+                <label class="block font-medium mb-1">Tunnel Endpoint URL (HTTPS Recommended)</label>
+                <input
+                  v-model="form.httpTunnel.url"
+                  type="text"
+                  placeholder="https://yourdomain.com/phyds_edge_xxxxxx.php"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div class="col-span-3">
+                <label class="block font-medium mb-1">Timeout (s)</label>
+                <input
+                  v-model.number="form.httpTunnel.timeoutSecs"
+                  type="number"
+                  min="5"
+                  max="300"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between mb-1">
+                <label class="font-medium">256-bit Tunnel Secret Key (stored in OS Vault)</label>
+                <button
+                  type="button"
+                  :disabled="generatingScript"
+                  class="px-2.5 py-1 rounded-md bg-violet-600 hover:bg-violet-500 text-white font-semibold inline-flex items-center gap-1 text-[11px]"
+                  @click="handleGenerateTunnelScript"
+                >
+                  <Loader2 v-if="generatingScript" class="w-3 h-3 animate-spin" />
+                  <KeyRound v-else class="w-3 h-3" />
+                  Generate Key &amp; PHP Script
+                </button>
+              </div>
+              <input
+                v-model="form.httpTunnelSecret"
+                type="password"
+                :placeholder="editingProfile?.hasHttpTunnelSecret ? '•••••••• (saved in OS Vault)' : '64-char hex key — click Generate Key & PHP Script'"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div class="flex flex-wrap items-center gap-4 text-[11px]">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input v-model="form.httpTunnel.verifyTls" type="checkbox" class="rounded" />
+                <span>Verify HTTPS Certificate</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer text-amber-600 dark:text-amber-400">
+                <input v-model="form.httpTunnel.allowInsecureHttp" type="checkbox" class="rounded" />
+                <span>Allow insecure http:// (local/private only)</span>
+              </label>
+            </div>
+
+            <div
+              v-if="form.engine === 'mysql' || form.engine === 'mariadb'"
+              class="p-3 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 dark:bg-surface-850/60 space-y-2"
+            >
+              <label class="inline-flex items-center gap-2 cursor-pointer font-medium">
+                <input v-model="form.httpTunnel.useSocket" type="checkbox" class="rounded" />
+                <span>Use Unix Socket on Server</span>
+              </label>
+              <input
+                v-if="form.httpTunnel.useSocket"
+                v-model="form.httpTunnel.socketPath"
+                type="text"
+                placeholder="/var/run/mysqld/mysqld.sock"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-3 py-1.5 font-mono"
+              />
+            </div>
+
+            <!-- Generated PHP Script Box -->
+            <div
+              v-if="generatedScript"
+              class="p-3 rounded-lg border border-emerald-500/40 bg-emerald-500/5 space-y-2"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-emerald-600 dark:text-emerald-400 font-mono text-[11px]">
+                  {{ generatedScript.suggestedFilename }}
+                </span>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 text-[11px]"
+                    @click="copyTunnelScript"
+                  >
+                    <Copy class="w-3 h-3" />
+                    Copy PHP
+                  </button>
+                  <button
+                    type="button"
+                    class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white inline-flex items-center gap-1 text-[11px] font-semibold"
+                    @click="saveTunnelScript"
+                  >
+                    <Download class="w-3 h-3" />
+                    Save .php
+                  </button>
+                </div>
+              </div>
+              <pre class="p-2.5 rounded-lg bg-slate-950 text-emerald-300 font-mono text-[10px] max-h-36 overflow-auto">{{ generatedScript.phpScript }}</pre>
             </div>
           </div>
         </template>

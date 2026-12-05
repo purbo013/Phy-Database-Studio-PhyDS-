@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult, ErrorCategory};
 use crate::models::{
     AppSettings, CompareProfile, ConnectionGroup, ConnectionInput, ConnectionProfile,
-    DatabaseEngine, ImportColumnMapping, ImportMappingTemplate, LogEntry, QueryHistoryEntry,
+    DatabaseEngine, HttpTunnelConfig, ImportColumnMapping, ImportMappingTemplate, LogEntry, QueryHistoryEntry,
     SavedQuery, SqlSnippet, SshAuthMethod, SshConfig, SslMode, WorkspaceSession,
 };
 use crate::security::{contains_sensitive_sql, redact_sensitive, CredentialVault, SecretKind};
@@ -88,10 +88,12 @@ impl LocalStore {
                 read_only INTEGER NOT NULL DEFAULT 0,
                 confirm_destructive INTEGER NOT NULL DEFAULT 1,
                 ssh_json TEXT NOT NULL DEFAULT '{}',
+                http_tunnel_json TEXT NOT NULL DEFAULT '{}',
                 has_db_password INTEGER NOT NULL DEFAULT 0,
                 has_ssh_password INTEGER NOT NULL DEFAULT 0,
                 has_ssh_passphrase INTEGER NOT NULL DEFAULT 0,
                 has_jump_secret INTEGER NOT NULL DEFAULT 0,
+                has_http_tunnel_secret INTEGER NOT NULL DEFAULT 0,
                 last_connected_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -301,6 +303,18 @@ impl LocalStore {
             }
         }
 
+        // Auto-migrate existing DBs missing http_tunnel columns
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN http_tunnel_json TEXT NOT NULL DEFAULT '{}'",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN has_http_tunnel_secret INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+
         Ok(())
     }
 
@@ -473,6 +487,16 @@ impl LocalStore {
             options.insert(o.get::<String, _>("opt_key"), o.get::<String, _>("opt_value"));
         }
 
+        let http_tunnel_json: String = row
+            .try_get("http_tunnel_json")
+            .unwrap_or_else(|_| "{}".to_string());
+        let http_tunnel: HttpTunnelConfig =
+            serde_json::from_str(&http_tunnel_json).unwrap_or_default();
+        let has_http_tunnel_secret = row
+            .try_get::<i64, _>("has_http_tunnel_secret")
+            .unwrap_or(0)
+            != 0;
+
         Ok(ConnectionProfile {
             id,
             name: row.get("name"),
@@ -494,11 +518,13 @@ impl LocalStore {
             read_only: row.get::<i64, _>("read_only") != 0,
             confirm_destructive: row.get::<i64, _>("confirm_destructive") != 0,
             ssh,
+            http_tunnel,
             options,
             has_db_password: row.get::<i64, _>("has_db_password") != 0,
             has_ssh_password: row.get::<i64, _>("has_ssh_password") != 0,
             has_ssh_passphrase: row.get::<i64, _>("has_ssh_passphrase") != 0,
             has_jump_secret: row.get::<i64, _>("has_jump_secret") != 0,
+            has_http_tunnel_secret,
             last_connected_at: row.get("last_connected_at"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
@@ -568,6 +594,23 @@ impl LocalStore {
                 has_jump_secret = true;
             }
         }
+        let mut has_http_tunnel_secret = existing
+            .as_ref()
+            .map(|p| p.has_http_tunnel_secret)
+            .unwrap_or(false);
+        if let Some(ref hsec) = input.http_tunnel_secret {
+            if !hsec.trim().is_empty() {
+                vault.set_secret(&profile_id, SecretKind::HttpTunnelSecret, hsec.trim())?;
+                has_http_tunnel_secret = true;
+            }
+        }
+        let http_tunnel = input
+            .http_tunnel
+            .clone()
+            .or_else(|| existing.as_ref().map(|p| p.http_tunnel.clone()))
+            .unwrap_or_default();
+        let http_tunnel_json =
+            serde_json::to_string(&http_tunnel).unwrap_or_else(|_| "{}".to_string());
 
         let ssl_str = match input.ssl_mode {
             SslMode::Disable => "disable",
@@ -587,9 +630,9 @@ impl LocalStore {
                 id, name, group_id, color, is_favorite, engine, host, port, username,
                 default_database, file_path, create_if_missing, ssl_mode, ssl_ca_cert_path,
                 charset, connect_timeout_secs, query_timeout_secs, read_only, confirm_destructive,
-                ssh_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret,
+                ssh_json, http_tunnel_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret, has_http_tunnel_secret,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 group_id = excluded.group_id,
@@ -610,10 +653,12 @@ impl LocalStore {
                 read_only = excluded.read_only,
                 confirm_destructive = excluded.confirm_destructive,
                 ssh_json = excluded.ssh_json,
+                http_tunnel_json = excluded.http_tunnel_json,
                 has_db_password = excluded.has_db_password,
                 has_ssh_password = excluded.has_ssh_password,
                 has_ssh_passphrase = excluded.has_ssh_passphrase,
                 has_jump_secret = excluded.has_jump_secret,
+                has_http_tunnel_secret = excluded.has_http_tunnel_secret,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -637,10 +682,12 @@ impl LocalStore {
         .bind(if input.read_only { 1_i64 } else { 0_i64 })
         .bind(if input.confirm_destructive { 1_i64 } else { 0_i64 })
         .bind(&ssh_json)
+        .bind(&http_tunnel_json)
         .bind(if has_db_password { 1_i64 } else { 0_i64 })
         .bind(if has_ssh_password { 1_i64 } else { 0_i64 })
         .bind(if has_ssh_passphrase { 1_i64 } else { 0_i64 })
         .bind(if has_jump_secret { 1_i64 } else { 0_i64 })
+        .bind(if has_http_tunnel_secret { 1_i64 } else { 0_i64 })
         .bind(&created_at)
         .bind(&now)
         .execute(&self.pool)
@@ -1265,6 +1312,8 @@ mod tests {
             ssh_password: None,
             ssh_passphrase: None,
             jump_secret: None,
+            http_tunnel: None,
+            http_tunnel_secret: None,
             options: None,
         };
 

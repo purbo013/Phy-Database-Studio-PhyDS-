@@ -863,11 +863,13 @@ mod tests {
             read_only: false,
             confirm_destructive: true,
             ssh: SshConfig::default(),
+            http_tunnel: crate::models::HttpTunnelConfig::default(),
             options: HashMap::new(),
             has_db_password: false,
             has_ssh_password: false,
             has_ssh_passphrase: false,
             has_jump_secret: false,
+            has_http_tunnel_secret: false,
             last_connected_at: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -878,6 +880,7 @@ mod tests {
             effective_host: String::new(),
             effective_port: 0,
             db_password: None,
+            http_tunnel_secret: None,
         };
 
         let driver = SqliteDriver;

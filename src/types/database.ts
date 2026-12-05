@@ -26,6 +26,22 @@ export interface SshConfig {
   keepaliveSecs?: number | null;
 }
 
+export interface HttpTunnelConfig {
+  enabled: boolean;
+  url: string;
+  timeoutSecs: number;
+  useSocket: boolean;
+  socketPath?: string | null;
+  allowInsecureHttp: boolean;
+  verifyTls: boolean;
+}
+
+export interface GeneratedHttpTunnelScript {
+  secretHex: string;
+  suggestedFilename: string;
+  phpScript: string;
+}
+
 export interface ConnectionGroup {
   id: string;
   name: string;
@@ -54,11 +70,13 @@ export interface ConnectionProfile {
   readOnly: boolean;
   confirmDestructive: boolean;
   ssh: SshConfig;
+  httpTunnel?: HttpTunnelConfig;
   options: Record<string, string>;
   hasDbPassword: boolean;
   hasSshPassword: boolean;
   hasSshPassphrase: boolean;
   hasJumpSecret: boolean;
+  hasHttpTunnelSecret?: boolean;
   lastConnectedAt?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -90,6 +108,8 @@ export interface ConnectionInput {
   sshPassword?: string | null;
   sshPassphrase?: string | null;
   jumpSecret?: string | null;
+  httpTunnel?: HttpTunnelConfig | null;
+  httpTunnelSecret?: string | null;
   options?: Record<string, string> | null;
 }
 

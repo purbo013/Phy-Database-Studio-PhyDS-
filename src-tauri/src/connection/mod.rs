@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::drivers::{get_driver, DriverSession};
+use crate::drivers::{get_driver, DatabaseDriver, DriverSession};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ActiveSessionInfo, ConnectionInput, ConnectionProfile, DatabaseEngine, ResolvedConnectionConfig,
@@ -103,6 +103,23 @@ impl SessionManager {
             },
         };
 
+        let http_tunnel_secret = match input.http_tunnel_secret.clone().filter(|s| !s.trim().is_empty()) {
+            Some(s) => Some(s),
+            None => match input.id.as_deref() {
+                Some(pid) => vault.get_secret(pid, SecretKind::HttpTunnelSecret)?,
+                None => None,
+            },
+        };
+        let http_tunnel = input.http_tunnel.clone().unwrap_or_default();
+        let use_http_tunnel = http_tunnel.enabled
+            && matches!(
+                input.engine,
+                DatabaseEngine::Mysql
+                    | DatabaseEngine::Mariadb
+                    | DatabaseEngine::Postgres
+                    | DatabaseEngine::Cockroachdb
+            );
+
         let temp_profile = ConnectionProfile {
             id: input.id.clone().unwrap_or_else(|| "draft".to_string()),
             name: input.name.clone(),
@@ -124,11 +141,13 @@ impl SessionManager {
             read_only: input.read_only,
             confirm_destructive: input.confirm_destructive,
             ssh: input.ssh.clone(),
+            http_tunnel,
             options: input.options.clone().unwrap_or_default(),
             has_db_password: db_password.is_some(),
             has_ssh_password: false,
             has_ssh_passphrase: false,
             has_jump_secret: false,
+            has_http_tunnel_secret: http_tunnel_secret.is_some(),
             last_connected_at: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -136,7 +155,7 @@ impl SessionManager {
 
         let mut temp_tunnel: Option<ActiveSshTunnel> = None;
         let (effective_host, effective_port) =
-            if temp_profile.ssh.enabled && temp_profile.engine != DatabaseEngine::Sqlite {
+            if !use_http_tunnel && temp_profile.ssh.enabled && temp_profile.engine != DatabaseEngine::Sqlite {
                 let ssh_secrets = Self::resolve_ssh_secrets(
                     input.id.as_deref(),
                     input.ssh_password.clone(),
@@ -176,10 +195,17 @@ impl SessionManager {
             effective_host,
             effective_port,
             db_password,
+            http_tunnel_secret,
         };
 
-        let driver = get_driver(input.engine);
-        let res = driver.test_connection(&resolved).await;
+        let res = if use_http_tunnel {
+            crate::http_tunnel::HttpTunnelDriver
+                .test_connection(&resolved)
+                .await
+        } else {
+            let driver = get_driver(input.engine);
+            driver.test_connection(&resolved).await
+        };
         if let Some(t) = temp_tunnel {
             t.close();
         }
@@ -192,10 +218,19 @@ impl SessionManager {
         vault: &CredentialVault,
     ) -> AppResult<ActiveSessionInfo> {
         let db_password = vault.get_secret(&profile.id, SecretKind::DbPassword)?;
+        let http_tunnel_secret = vault.get_secret(&profile.id, SecretKind::HttpTunnelSecret)?;
+        let use_http_tunnel = profile.http_tunnel.enabled
+            && matches!(
+                profile.engine,
+                DatabaseEngine::Mysql
+                    | DatabaseEngine::Mariadb
+                    | DatabaseEngine::Postgres
+                    | DatabaseEngine::Cockroachdb
+            );
 
         let mut ssh_tunnel: Option<ActiveSshTunnel> = None;
         let (effective_host, effective_port) =
-            if profile.ssh.enabled && profile.engine != DatabaseEngine::Sqlite {
+            if !use_http_tunnel && profile.ssh.enabled && profile.engine != DatabaseEngine::Sqlite {
                 let ssh_secrets =
                     Self::resolve_ssh_secrets(Some(&profile.id), None, None, None, vault)?;
                 let tunnel = start_ssh_tunnel(
@@ -232,16 +267,21 @@ impl SessionManager {
             effective_host,
             effective_port,
             db_password,
+            http_tunnel_secret,
         };
 
-        let driver = get_driver(profile.engine);
-        let driver_session = match driver.connect(&resolved).await {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(t) = ssh_tunnel {
-                    t.close();
+        let driver_session = if use_http_tunnel {
+            crate::http_tunnel::HttpTunnelDriver.connect(&resolved).await?
+        } else {
+            let driver = get_driver(profile.engine);
+            match driver.connect(&resolved).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(t) = ssh_tunnel {
+                        t.close();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
         };
 

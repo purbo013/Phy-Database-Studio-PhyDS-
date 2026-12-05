@@ -428,6 +428,12 @@ pub async fn dispatch_rpc_command(
                     .await?,
             )
         }
+        "generate_http_tunnel_script" => {
+            let existing: Option<String> = arg_opt(&args, "existingSecretHex")?;
+            to_json(crate::http_tunnel::generate_php_tunnel_script(
+                existing.as_deref(),
+            )?)
+        }
         "duplicate_connection_profile" => {
             let profile_id: String = arg_req(&args, "profileId")?;
             to_json(state.store.duplicate_profile(&profile_id).await?)
@@ -1972,6 +1978,9 @@ async fn export_connections_encrypted_internal(
         let jump_secret = state
             .vault
             .get_secret(&p.id, crate::security::SecretKind::JumpSecret)?;
+        let http_tunnel_secret = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::HttpTunnelSecret)?;
 
         let group_name = p
             .group_id
@@ -2006,6 +2015,8 @@ async fn export_connections_encrypted_internal(
                 ssh_password,
                 ssh_passphrase,
                 jump_secret,
+                http_tunnel: Some(p.http_tunnel),
+                http_tunnel_secret,
                 options: Some(p.options),
             },
         });
@@ -2126,4 +2137,11 @@ pub async fn import_connections_encrypted(
     master_password: String,
 ) -> AppResult<ImportConnectionsSummary> {
     import_connections_encrypted_internal(&state, &payload_json, &master_password).await
+}
+
+#[tauri::command]
+pub fn generate_http_tunnel_script(
+    existing_secret_hex: Option<String>,
+) -> AppResult<crate::http_tunnel::GeneratedHttpTunnelScript> {
+    crate::http_tunnel::generate_php_tunnel_script(existing_secret_hex.as_deref())
 }

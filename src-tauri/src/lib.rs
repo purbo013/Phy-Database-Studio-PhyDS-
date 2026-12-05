@@ -7,6 +7,7 @@ pub mod ddl;
 pub mod drivers;
 pub mod error;
 pub mod http_bridge;
+pub mod http_tunnel;
 pub mod import_export;
 pub mod models;
 pub mod query;
@@ -102,6 +103,7 @@ pub fn run() {
             commands::save_connection_profile,
             commands::export_connections_encrypted,
             commands::import_connections_encrypted,
+            commands::generate_http_tunnel_script,
             commands::duplicate_connection_profile,
             commands::delete_connection_profile,
             commands::test_ssh_config,

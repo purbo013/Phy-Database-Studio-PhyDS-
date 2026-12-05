@@ -28,6 +28,7 @@ import type {
   ExportScope,
   FilterGroup,
   ForeignKeyRelation,
+  GeneratedHttpTunnelScript,
   ImportColumnMapping,
   ImportExecuteRequest,
   ImportExecutionReport,
@@ -111,6 +112,7 @@ const CMD_LABELS: Record<string, string> = {
   save_connection_profile: 'Saving connection profile…',
   export_connections_encrypted: 'Encrypting connection backup…',
   import_connections_encrypted: 'Decrypting & importing connections…',
+  generate_http_tunnel_script: 'Generating hardened HTTP tunnel script…',
   duplicate_connection_profile: 'Duplicating connection profile…',
   delete_connection_profile: 'Deleting connection profile…',
   test_ssh_config: 'Testing SSH tunnel…',
@@ -231,6 +233,10 @@ export const backendApi = {
     callBackend<{ imported: number; skipped: number }>('import_connections_encrypted', {
       payloadJson,
       masterPassword,
+    }),
+  generateHttpTunnelScript: (existingSecretHex?: string | null) =>
+    callBackend<GeneratedHttpTunnelScript>('generate_http_tunnel_script', {
+      existingSecretHex: existingSecretHex ?? null,
     }),
   duplicateConnectionProfile: (profileId: string) =>
     callBackend<ConnectionProfile>('duplicate_connection_profile', { profileId }),

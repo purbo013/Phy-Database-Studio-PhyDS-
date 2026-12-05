@@ -24,6 +24,7 @@ pub enum SecretKind {
     SshPassword,
     SshPassphrase,
     JumpSecret,
+    HttpTunnelSecret,
 }
 
 impl SecretKind {
@@ -33,6 +34,7 @@ impl SecretKind {
             Self::SshPassword => "ssh_password",
             Self::SshPassphrase => "ssh_passphrase",
             Self::JumpSecret => "jump_secret",
+            Self::HttpTunnelSecret => "http_tunnel_secret",
         }
     }
 }
@@ -178,6 +180,7 @@ impl CredentialVault {
             SecretKind::SshPassword,
             SecretKind::SshPassphrase,
             SecretKind::JumpSecret,
+            SecretKind::HttpTunnelSecret,
         ] {
             let _ = self.delete_secret(profile_id, kind);
         }

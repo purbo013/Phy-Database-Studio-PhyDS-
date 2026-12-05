@@ -102,6 +102,43 @@ pub struct SshConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HttpTunnelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_http_tunnel_timeout")]
+    pub timeout_secs: u32,
+    #[serde(default)]
+    pub use_socket: bool,
+    #[serde(default)]
+    pub socket_path: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default = "default_true")]
+    pub verify_tls: bool,
+}
+
+fn default_http_tunnel_timeout() -> u32 {
+    30
+}
+
+impl Default for HttpTunnelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            timeout_secs: 30,
+            use_socket: false,
+            socket_path: None,
+            allow_insecure_http: false,
+            verify_tls: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectionGroup {
     pub id: String,
     pub name: String,
@@ -132,11 +169,15 @@ pub struct ConnectionProfile {
     pub read_only: bool,
     pub confirm_destructive: bool,
     pub ssh: SshConfig,
+    #[serde(default)]
+    pub http_tunnel: HttpTunnelConfig,
     pub options: HashMap<String, String>,
     pub has_db_password: bool,
     pub has_ssh_password: bool,
     pub has_ssh_passphrase: bool,
     pub has_jump_secret: bool,
+    #[serde(default)]
+    pub has_http_tunnel_secret: bool,
     pub last_connected_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -170,6 +211,10 @@ pub struct ConnectionInput {
     pub ssh_password: Option<String>,
     pub ssh_passphrase: Option<String>,
     pub jump_secret: Option<String>,
+    #[serde(default)]
+    pub http_tunnel: Option<HttpTunnelConfig>,
+    #[serde(default)]
+    pub http_tunnel_secret: Option<String>,
     pub options: Option<HashMap<String, String>>,
 }
 
@@ -179,6 +224,7 @@ pub struct ResolvedConnectionConfig {
     pub effective_host: String,
     pub effective_port: u16,
     pub db_password: Option<String>,
+    pub http_tunnel_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

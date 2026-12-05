@@ -780,7 +780,13 @@ async function confirmDeleteNow() {
               >
                 <span>{{ engineLabel(prof.engine) }}</span>
                 <span
-                  v-if="prof.ssh?.enabled"
+                  v-if="prof.httpTunnel?.enabled"
+                  class="px-1 rounded bg-violet-500/15 text-violet-600 dark:text-violet-400 font-semibold text-[9px] shrink-0"
+                >
+                  HTTP
+                </span>
+                <span
+                  v-else-if="prof.ssh?.enabled"
                   class="px-1 rounded bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-semibold text-[9px] shrink-0"
                 >
                   SSH
