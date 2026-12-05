@@ -723,6 +723,7 @@ export interface DataCompareRequest {
   compareColumns: string[];
   whereFilter?: string | null;
   maxRows: number;
+  includeIdentical?: boolean;
 }
 
 export interface DataRowDiff {
@@ -744,6 +745,8 @@ export interface DataCompareResult {
   differentCount: number;
   truncated: boolean;
   rowDiffs: DataRowDiff[];
+  compareMode: 'key' | 'full_row';
+  notes: string[];
   durationMs: number;
 }
 

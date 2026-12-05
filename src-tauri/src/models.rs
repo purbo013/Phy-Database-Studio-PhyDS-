@@ -976,13 +976,19 @@ pub struct DataCompareRequest {
     pub compare_columns: Vec<String>,
     pub where_filter: Option<String>,
     pub max_rows: u32,
+    #[serde(default = "default_true")]
+    pub include_identical: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataRowDiff {
     pub key_text: String,
-    pub status: CompareStatus, // OnlyInSource | OnlyInTarget | Different
+    pub status: CompareStatus, // Same | OnlyInSource | OnlyInTarget | Different
     pub source_row: Option<Vec<serde_json::Value>>,
     pub target_row: Option<Vec<serde_json::Value>>,
     pub changed_columns: Vec<String>,
@@ -1001,6 +1007,8 @@ pub struct DataCompareResult {
     pub different_count: usize,
     pub truncated: bool,
     pub row_diffs: Vec<DataRowDiff>,
+    pub compare_mode: String,
+    pub notes: Vec<String>,
     pub duration_ms: u64,
 }
 

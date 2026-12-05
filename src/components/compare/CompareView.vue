@@ -27,6 +27,7 @@ import type {
   CompareProfile,
   CompareStatus,
   DataCompareResult,
+  DataRowDiff,
   SchemaCompareResult,
   SchemaDiffItem,
   SyncExecutionResult,
@@ -70,7 +71,10 @@ const dataOpts = reactive({
   keyColumnsCsv: '',
   whereFilter: '',
   maxRows: 5000,
+  includeIdentical: true,
 });
+const dataFilter = ref<'all' | CompareStatus>('all');
+
 
 // Results
 const schemaResult = ref<SchemaCompareResult | null>(null);
@@ -228,11 +232,13 @@ async function runComparison() {
         compareColumns: [],
         whereFilter: dataOpts.whereFilter.trim() || null,
         maxRows: dataOpts.maxRows,
+        includeIdentical: dataOpts.includeIdentical,
       });
       dataResult.value = res;
       Object.keys(checkedRows).forEach((k) => delete checkedRows[k]);
-      res.rowDiffs.forEach((rd) => {
-        checkedRows[rd.keyText] = true;
+      dataFilter.value = 'all';
+      res.rowDiffs.forEach((rd, i) => {
+        checkedRows[String(i)] = rd.status !== 'same';
       });
     }
   } catch (e) {
@@ -291,8 +297,8 @@ const generatedSyncStatements = computed<string[]>(() => {
       out.push(...stmts);
     }
   } else if (mode.value === 'data' && dataResult.value) {
-    for (const rd of dataResult.value.rowDiffs) {
-      if (!checkedRows[rd.keyText]) continue;
+    for (const [i, rd] of dataResult.value.rowDiffs.entries()) {
+      if (rd.status === 'same' || !checkedRows[String(i)]) continue;
       out.push(
         syncDirection.value === 's2t'
           ? rd.syncSqlSourceToTarget
@@ -425,6 +431,27 @@ async function deleteProfile(id: string) {
   await backendApi.deleteCompareProfile(id);
   profiles.value = await backendApi.listCompareProfiles();
 }
+
+const filteredDataRows = computed<[number, DataRowDiff][]>(() => {
+  const rows = dataResult.value?.rowDiffs ?? [];
+  const out: [number, DataRowDiff][] = [];
+  rows.forEach((rd, i) => {
+    if (dataFilter.value === 'all' || rd.status === dataFilter.value) out.push([i, rd]);
+  });
+  return out;
+});
+
+const dataFilterChips = computed(() => {
+  const r = dataResult.value;
+  const rows = r?.rowDiffs ?? [];
+  return [
+    { id: 'all' as const, label: 'All', count: rows.length },
+    { id: 'same' as const, label: 'Identical', count: r?.sameCount ?? 0 },
+    { id: 'only_in_source' as const, label: 'Only in Source', count: r?.onlyInSourceCount ?? 0 },
+    { id: 'only_in_target' as const, label: 'Only in Target', count: r?.onlyInTargetCount ?? 0 },
+    { id: 'different' as const, label: 'Different', count: r?.differentCount ?? 0 },
+  ];
+});
 
 function statusBadgeClass(st: CompareStatus): string {
   switch (st) {
@@ -679,10 +706,14 @@ function statusBadgeClass(st: CompareStatus): string {
           <input
             v-model="dataOpts.keyColumnsCsv"
             type="text"
-            placeholder="Auto-detect PK (or col1, col2)"
+            placeholder="Auto-detect key (else compares all columns)"
             class="w-48 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2 py-0.5 font-mono"
           />
         </div>
+        <label class="flex items-center gap-1 cursor-pointer">
+          <input v-model="dataOpts.includeIdentical" type="checkbox" class="rounded" />
+          <span class="text-slate-400">Show identical rows</span>
+        </label>
         <div class="flex items-center gap-1.5 flex-1">
           <span class="text-slate-400">WHERE Filter:</span>
           <input
@@ -875,14 +906,27 @@ function statusBadgeClass(st: CompareStatus): string {
               <span class="text-amber-500">Different Values: <strong>{{ dataResult.differentCount }}</strong></span>
             </div>
             <span class="text-slate-400">
-              Key: <code>{{ dataResult.keyColumns.join(', ') }}</code> · {{ dataResult.durationMs }} ms
+              Key: <code>{{ dataResult.compareMode === 'full_row' ? 'All columns (no key found)' : dataResult.keyColumns.join(', ') }}</code> · {{ dataResult.durationMs }} ms
               <span v-if="dataResult.truncated" class="text-amber-500 ml-1">(Capped at max rows)</span>
             </span>
           </div>
 
-          <div v-if="dataResult.rowDiffs.length === 0" class="flex-1 flex items-center justify-center text-emerald-500 font-semibold gap-2">
+          <div v-if="dataResult.notes.length" class="px-4 py-1.5 border-b border-sky-500/30 bg-sky-500/10 text-sky-400 text-[11px] space-y-0.5">
+            <div v-for="(n, ni) in dataResult.notes" :key="ni">{{ n }}</div>
+          </div>
+          <div class="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 text-[11px]">
+            <button
+              v-for="f in dataFilterChips"
+              :key="f.id"
+              class="px-2 py-0.5 rounded border"
+              :class="dataFilter === f.id ? 'bg-brand-500/20 border-brand-500 text-brand-400' : 'border-slate-300 dark:border-slate-700 text-slate-400'"
+              @click="dataFilter = f.id"
+            >{{ f.label }} ({{ f.count }})</button>
+          </div>
+
+          <div v-if="filteredDataRows.length === 0" class="flex-1 flex items-center justify-center text-emerald-500 font-semibold gap-2">
             <CheckCircle2 class="w-5 h-5" />
-            All compared rows are 100% identical!
+            No rows match this filter.
           </div>
 
           <div v-else class="flex-1 overflow-auto">
@@ -902,16 +946,17 @@ function statusBadgeClass(st: CompareStatus): string {
               </thead>
               <tbody>
                 <tr
-                  v-for="rd in dataResult.rowDiffs"
-                  :key="rd.keyText"
+                  v-for="[ri, rd] in filteredDataRows"
+                  :key="ri"
                   class="border-b border-slate-100 dark:border-slate-800/70"
                   :class="{
                     'bg-emerald-500/5': rd.status === 'only_in_source',
                     'bg-rose-500/5': rd.status === 'only_in_target',
+                    'opacity-60': rd.status === 'same',
                   }"
                 >
                   <td class="py-1.5 px-2.5 text-center">
-                    <input v-model="checkedRows[rd.keyText]" type="checkbox" class="rounded" />
+                    <input v-if="rd.status !== 'same'" v-model="checkedRows[String(ri)]" type="checkbox" class="rounded" />
                   </td>
                   <td class="py-1.5 px-2.5 whitespace-nowrap">
                     <span class="px-1.5 py-0.5 rounded font-bold uppercase text-[9px]" :class="statusBadgeClass(rd.status)">

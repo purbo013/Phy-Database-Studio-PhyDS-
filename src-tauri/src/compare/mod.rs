@@ -776,7 +776,46 @@ fn build_row_update_sql(
     )
 }
 
-/// Pure in-memory keyed row diff engine with SHA-256 fast-path + exact column verification.
+/// Result of an in-memory row diff.
+pub struct DataDiffOutcome {
+    pub same_count: usize,
+    pub only_in_source: usize,
+    pub only_in_target: usize,
+    pub different: usize,
+    /// Row-level results. Identical rows are included (status `Same`) when requested.
+    pub rows: Vec<DataRowDiff>,
+    pub notes: Vec<String>,
+}
+
+fn truncate_key_text(s: String) -> String {
+    if s.chars().count() > 160 {
+        let cut: String = s.chars().take(160).collect();
+        format!("{}…", cut)
+    } else {
+        s
+    }
+}
+
+fn same_row_entry(key_text: String, srow: Vec<serde_json::Value>, trow: Vec<serde_json::Value>) -> DataRowDiff {
+    DataRowDiff {
+        key_text,
+        status: CompareStatus::Same,
+        source_row: Some(srow),
+        target_row: Some(trow),
+        changed_columns: Vec::new(),
+        sync_sql_source_to_target: String::new(),
+        sync_sql_target_to_source: String::new(),
+    }
+}
+
+/// Pure in-memory row diff engine.
+///
+/// * With `key_cols`: rows are matched by key; matched rows are `Same` or `Different`
+///   (with the exact changed columns), unmatched rows are only-in-source / only-in-target.
+/// * With empty `key_cols` (tables without any usable key): **full-row mode** — rows are
+///   matched by all column values as a multiset, so duplicates are counted correctly.
+///   A modified row then shows up as one only-in-source plus one only-in-target row.
+#[allow(clippy::too_many_arguments)]
 pub fn diff_keyed_datasets(
     cols: &[String],
     key_cols: &[String],
@@ -786,15 +825,107 @@ pub fn diff_keyed_datasets(
     tgt_table: &TableRef,
     src_engine: DatabaseEngine,
     tgt_engine: DatabaseEngine,
-) -> AppResult<(usize, usize, usize, usize, Vec<DataRowDiff>)> {
+    include_identical: bool,
+) -> AppResult<DataDiffOutcome> {
+    let mut notes = Vec::new();
+    let mut out = DataDiffOutcome {
+        same_count: 0,
+        only_in_source: 0,
+        only_in_target: 0,
+        different: 0,
+        rows: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    // ---------------------------------------------------------------- full-row mode
+    if key_cols.is_empty() {
+        let all_idx: Vec<usize> = (0..cols.len()).collect();
+        let make_key = |row: &[serde_json::Value]| -> String {
+            all_idx
+                .iter()
+                .map(|&i| canonical_cell_key(row.get(i).unwrap_or(&serde_json::Value::Null)))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let mut src_map: BTreeMap<String, Vec<Vec<serde_json::Value>>> = BTreeMap::new();
+        for r in src_rows {
+            src_map.entry(make_key(&r)).or_default().push(r);
+        }
+        let mut tgt_map: BTreeMap<String, Vec<Vec<serde_json::Value>>> = BTreeMap::new();
+        for r in tgt_rows {
+            tgt_map.entry(make_key(&r)).or_default().push(r);
+        }
+
+        let all_keys: BTreeSet<String> = src_map.keys().chain(tgt_map.keys()).cloned().collect();
+        let mut has_duplicates = false;
+
+        for k in all_keys {
+            let mut s = src_map.remove(&k).unwrap_or_default();
+            let mut t = tgt_map.remove(&k).unwrap_or_default();
+            if s.len() > 1 || t.len() > 1 {
+                has_duplicates = true;
+            }
+            let common = s.len().min(t.len());
+            for _ in 0..common {
+                let (srow, trow) = (s.pop().unwrap(), t.pop().unwrap());
+                out.same_count += 1;
+                if include_identical {
+                    out.rows.push(same_row_entry(truncate_key_text(k.clone()), srow, trow));
+                }
+            }
+            for srow in s {
+                out.only_in_source += 1;
+                out.rows.push(DataRowDiff {
+                    key_text: truncate_key_text(k.clone()),
+                    status: CompareStatus::OnlyInSource,
+                    sync_sql_source_to_target: build_row_insert_sql(tgt_table, cols, &srow, tgt_engine),
+                    sync_sql_target_to_source: build_row_delete_sql(src_table, cols, &all_idx, &srow, src_engine),
+                    source_row: Some(srow),
+                    target_row: None,
+                    changed_columns: Vec::new(),
+                });
+            }
+            for trow in t {
+                out.only_in_target += 1;
+                out.rows.push(DataRowDiff {
+                    key_text: truncate_key_text(k.clone()),
+                    status: CompareStatus::OnlyInTarget,
+                    sync_sql_source_to_target: build_row_delete_sql(tgt_table, cols, &all_idx, &trow, tgt_engine),
+                    sync_sql_target_to_source: build_row_insert_sql(src_table, cols, &trow, src_engine),
+                    source_row: None,
+                    target_row: Some(trow),
+                    changed_columns: Vec::new(),
+                });
+            }
+        }
+
+        notes.push(
+            "No primary or unique key was found, so rows were matched by the values of ALL columns. \
+             A modified row appears as one “only in source” plus one “only in target” row. \
+             Enter key column(s) to see column-level differences."
+                .to_string(),
+        );
+        if has_duplicates {
+            notes.push(
+                "Duplicate identical rows exist. Generated DELETE statements match every identical row, \
+                 so review them before applying."
+                    .to_string(),
+            );
+        }
+        out.notes = notes;
+        return Ok(out);
+    }
+
+    // ---------------------------------------------------------------- keyed mode
     let key_indices: Vec<usize> = key_cols
         .iter()
         .filter_map(|k| cols.iter().position(|c| c.eq_ignore_ascii_case(k)))
         .collect();
 
-    if key_indices.is_empty() {
+    if key_indices.len() != key_cols.len() {
         return Err(AppError::validation(
-            "Select at least one key column present in both tables for Data Compare.",
+            "Every key column must exist in both tables (and in the compared columns).",
         ));
     }
 
@@ -806,101 +937,85 @@ pub fn diff_keyed_datasets(
             .join(" | ")
     };
 
+    let mut dup_src = 0usize;
     let mut src_map: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for r in src_rows {
-        src_map.insert(make_key(&r), r);
+        if src_map.insert(make_key(&r), r).is_some() {
+            dup_src += 1;
+        }
     }
-
+    let mut dup_tgt = 0usize;
     let mut tgt_map: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for r in tgt_rows {
-        tgt_map.insert(make_key(&r), r);
+        if tgt_map.insert(make_key(&r), r).is_some() {
+            dup_tgt += 1;
+        }
+    }
+    if dup_src + dup_tgt > 0 {
+        notes.push(format!(
+            "The chosen key is not unique ({} duplicate row(s) in Source, {} in Target); only the last row per key is compared. \
+             Add more key columns for an exact result.",
+            dup_src, dup_tgt
+        ));
     }
 
     let all_keys: BTreeSet<String> = src_map.keys().chain(tgt_map.keys()).cloned().collect();
 
-    let mut same_count = 0usize;
-    let mut only_src = 0usize;
-    let mut only_tgt = 0usize;
-    let mut diff_count = 0usize;
-    let mut diffs = Vec::new();
-
     for k in all_keys {
         match (src_map.remove(&k), tgt_map.remove(&k)) {
             (Some(srow), None) => {
-                only_src += 1;
-                let s2t = build_row_insert_sql(tgt_table, cols, &srow, tgt_engine);
-                let t2s = build_row_delete_sql(src_table, cols, &key_indices, &srow, src_engine);
-                diffs.push(DataRowDiff {
+                out.only_in_source += 1;
+                out.rows.push(DataRowDiff {
                     key_text: k,
                     status: CompareStatus::OnlyInSource,
+                    sync_sql_source_to_target: build_row_insert_sql(tgt_table, cols, &srow, tgt_engine),
+                    sync_sql_target_to_source: build_row_delete_sql(src_table, cols, &key_indices, &srow, src_engine),
                     source_row: Some(srow),
                     target_row: None,
                     changed_columns: Vec::new(),
-                    sync_sql_source_to_target: s2t,
-                    sync_sql_target_to_source: t2s,
                 });
             }
             (None, Some(trow)) => {
-                only_tgt += 1;
-                let s2t = build_row_delete_sql(tgt_table, cols, &key_indices, &trow, tgt_engine);
-                let t2s = build_row_insert_sql(src_table, cols, &trow, src_engine);
-                diffs.push(DataRowDiff {
+                out.only_in_target += 1;
+                out.rows.push(DataRowDiff {
                     key_text: k,
                     status: CompareStatus::OnlyInTarget,
+                    sync_sql_source_to_target: build_row_delete_sql(tgt_table, cols, &key_indices, &trow, tgt_engine),
+                    sync_sql_target_to_source: build_row_insert_sql(src_table, cols, &trow, src_engine),
                     source_row: None,
                     target_row: Some(trow),
                     changed_columns: Vec::new(),
-                    sync_sql_source_to_target: s2t,
-                    sync_sql_target_to_source: t2s,
                 });
             }
             (Some(srow), Some(trow)) => {
-                // Fast SHA-256 hash check followed by exact column-by-column verification
-                if row_sha256(&srow) == row_sha256(&trow) {
-                    let exact_same = (0..cols.len()).all(|i| {
-                        canonical_cell_key(srow.get(i).unwrap_or(&serde_json::Value::Null))
-                            == canonical_cell_key(trow.get(i).unwrap_or(&serde_json::Value::Null))
-                    });
-                    if exact_same {
-                        same_count += 1;
-                        continue;
-                    }
-                }
-
+                // Fast SHA-256 hash check followed by exact column-by-column verification.
                 let mut changed_indices = Vec::new();
                 let mut changed_cols = Vec::new();
-                for (i, cname) in cols.iter().enumerate() {
-                    let sv = srow.get(i).unwrap_or(&serde_json::Value::Null);
-                    let tv = trow.get(i).unwrap_or(&serde_json::Value::Null);
-                    if canonical_cell_key(sv) != canonical_cell_key(tv) {
-                        changed_indices.push(i);
-                        changed_cols.push(cname.clone());
+                if row_sha256(&srow) != row_sha256(&trow) || srow.len() != trow.len() {
+                    for (i, cname) in cols.iter().enumerate() {
+                        let sv = srow.get(i).unwrap_or(&serde_json::Value::Null);
+                        let tv = trow.get(i).unwrap_or(&serde_json::Value::Null);
+                        if canonical_cell_key(sv) != canonical_cell_key(tv) {
+                            changed_indices.push(i);
+                            changed_cols.push(cname.clone());
+                        }
                     }
                 }
 
                 if changed_indices.is_empty() {
-                    same_count += 1;
+                    out.same_count += 1;
+                    if include_identical {
+                        out.rows.push(same_row_entry(k, srow, trow));
+                    }
                 } else {
-                    diff_count += 1;
+                    out.different += 1;
                     let s2t = build_row_update_sql(
-                        tgt_table,
-                        cols,
-                        &key_indices,
-                        &changed_indices,
-                        &srow,
-                        &trow,
-                        tgt_engine,
+                        tgt_table, cols, &key_indices, &changed_indices, &srow, &trow, tgt_engine,
                     );
                     let t2s = build_row_update_sql(
-                        src_table,
-                        cols,
-                        &key_indices,
-                        &changed_indices,
-                        &trow,
-                        &srow,
-                        src_engine,
+                        src_table, cols, &key_indices, &changed_indices, &trow, &srow, src_engine,
                     );
-                    diffs.push(DataRowDiff {
+                    out.rows.push(DataRowDiff {
                         key_text: k,
                         status: CompareStatus::Different,
                         source_row: Some(srow),
@@ -915,10 +1030,12 @@ pub fn diff_keyed_datasets(
         }
     }
 
-    Ok((same_count, only_src, only_tgt, diff_count, diffs))
+    out.notes = notes;
+    Ok(out)
 }
 
-/// Fetches ordered slices from Source and Target tables and compares rows by Primary / Custom Key.
+/// Fetches slices from Source and Target tables and compares rows by key — or by all
+/// column values when the table has no primary / unique key and none was specified.
 pub async fn run_data_compare(
     src_session: &ManagedSession,
     tgt_session: &ManagedSession,
@@ -956,15 +1073,45 @@ pub async fn run_data_compare(
         ));
     }
 
+    let in_common = |cols: &[String]| -> bool {
+        !cols.is_empty()
+            && cols
+                .iter()
+                .all(|k| common_cols.iter().any(|c| c.eq_ignore_ascii_case(k)))
+    };
+
+    // Key resolution: explicit > source PK > target PK > source unique index > full-row mode.
+    let mut notes: Vec<String> = Vec::new();
     let key_cols: Vec<String> = if !req.key_columns.is_empty() {
         req.key_columns.clone()
-    } else if !src_st.primary_key_columns.is_empty() {
+    } else if in_common(&src_st.primary_key_columns) {
         src_st.primary_key_columns.clone()
+    } else if in_common(&tgt_st.primary_key_columns) {
+        notes.push("Source has no primary key; the Target's primary key was used.".to_string());
+        tgt_st.primary_key_columns.clone()
     } else {
-        return Err(AppError::validation(
-            "Source table has no Primary Key. Please specify key column(s) explicitly for Data Compare.",
-        ));
+        let unique = src_session
+            .driver_session
+            .get_table_indexes(&src_st.table)
+            .await
+            .ok()
+            .and_then(|idx| {
+                idx.into_iter()
+                    .find(|i| i.is_unique && in_common(&i.columns))
+                    .map(|i| i.columns)
+            });
+        match unique {
+            Some(cols) => {
+                notes.push(format!(
+                    "No primary key; unique index on ({}) was used as the key.",
+                    cols.join(", ")
+                ));
+                cols
+            }
+            None => Vec::new(),
+        }
     };
+    let full_row_mode = key_cols.is_empty();
 
     let cap = req.max_rows.clamp(10, 50_000);
     let where_frag = req
@@ -977,15 +1124,40 @@ pub async fn run_data_compare(
 
     let build_fetch_sql = |tref: &TableRef, eng: DatabaseEngine| -> String {
         let sel_cols: Vec<String> = common_cols.iter().map(|c| quote_ident(c, eng)).collect();
-        let ord_cols: Vec<String> = key_cols.iter().map(|k| quote_ident(k, eng)).collect();
-        format!(
-            "SELECT {} FROM {}{} ORDER BY {} ASC LIMIT {}",
-            sel_cols.join(", "),
-            qualified_table_name(tref, eng),
-            where_frag,
-            ord_cols.join(", "),
-            cap + 1
-        )
+        let order_source: &Vec<String> = if full_row_mode { &common_cols } else { &key_cols };
+        // SQL Server cannot ORDER BY text/ntext/image/xml columns; skip ordering there in full-row mode.
+        let order = if full_row_mode && eng == DatabaseEngine::Mssql {
+            String::new()
+        } else {
+            format!(
+                " ORDER BY {} ASC",
+                order_source
+                    .iter()
+                    .map(|k| quote_ident(k, eng))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let fq = qualified_table_name(tref, eng);
+        if eng == DatabaseEngine::Mssql {
+            format!(
+                "SELECT TOP {} {} FROM {}{}{}",
+                cap + 1,
+                sel_cols.join(", "),
+                fq,
+                where_frag,
+                order
+            )
+        } else {
+            format!(
+                "SELECT {} FROM {}{}{} LIMIT {}",
+                sel_cols.join(", "),
+                fq,
+                where_frag,
+                order,
+                cap + 1
+            )
+        }
     };
 
     let src_sql = build_fetch_sql(&src_st.table, src_eng);
@@ -1031,28 +1203,37 @@ pub async fn run_data_compare(
     let truncated = src_rows.len() > cap as usize || tgt_rows.len() > cap as usize;
     src_rows.truncate(cap as usize);
     tgt_rows.truncate(cap as usize);
+    if truncated {
+        notes.push(format!(
+            "Only the first {} rows per table were compared; rows beyond the limit are not reported as missing.",
+            cap
+        ));
+    }
 
-    let (same_count, only_in_source_count, only_in_target_count, different_count, row_diffs) =
-        diff_keyed_datasets(
-            &common_cols,
-            &key_cols,
-            src_rows,
-            tgt_rows,
-            &src_st.table,
-            &tgt_st.table,
-            src_eng,
-            tgt_eng,
-        )?;
+    let outcome = diff_keyed_datasets(
+        &common_cols,
+        &key_cols,
+        src_rows,
+        tgt_rows,
+        &src_st.table,
+        &tgt_st.table,
+        src_eng,
+        tgt_eng,
+        req.include_identical,
+    )?;
+    notes.extend(outcome.notes);
 
     Ok(DataCompareResult {
         columns: common_cols,
         key_columns: key_cols,
-        same_count,
-        only_in_source_count,
-        only_in_target_count,
-        different_count,
+        compare_mode: if full_row_mode { "full_row" } else { "key" }.to_string(),
+        notes,
+        same_count: outcome.same_count,
+        only_in_source_count: outcome.only_in_source,
+        only_in_target_count: outcome.only_in_target,
+        different_count: outcome.different,
         truncated,
-        row_diffs,
+        row_diffs: outcome.rows,
         duration_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -1245,7 +1426,7 @@ mod tests {
             table: "players".into(),
         };
 
-        let (same, only_src, only_tgt, modified, diffs) = diff_keyed_datasets(
+        let o = diff_keyed_datasets(
             &cols,
             &keys,
             src_rows,
@@ -1254,8 +1435,10 @@ mod tests {
             &tref,
             DatabaseEngine::Postgres,
             DatabaseEngine::Postgres,
+            false,
         )
         .unwrap();
+        let (same, only_src, only_tgt, modified, diffs) = (o.same_count, o.only_in_source, o.only_in_target, o.different, o.rows);
 
         assert_eq!(same, 1);
         assert_eq!(only_src, 1);
@@ -1266,4 +1449,18 @@ mod tests {
             .iter()
             .any(|d| d.status == CompareStatus::Different && d.sync_sql_source_to_target.starts_with("UPDATE")));
     }
-}
+
+    #[test]
+    fn test_data_diff_full_row_mode_without_key() {
+        let cols = vec!["a".to_string(), "b".to_string()];
+        let r = |x: i64, y: &str| vec![serde_json::json!(x), serde_json::json!(y)];
+        let src = vec![r(1, "x"), r(1, "x"), r(2, "y")];
+        let tgt = vec![r(1, "x"), r(3, "z")];
+        let tref = TableRef { database: None, schema: Some("public".into()), table: "t".into() };
+        let o = diff_keyed_datasets(&cols, &[], src, tgt, &tref, &tref, DatabaseEngine::Postgres, DatabaseEngine::Postgres, true).unwrap();
+        assert_eq!(o.same_count, 1);
+        assert_eq!(o.only_in_source, 2);
+        assert_eq!(o.only_in_target, 1);
+        assert!(!o.notes.is_empty());
+        assert!(o.rows.iter().any(|d| d.sync_sql_source_to_target.starts_with("INSERT") || d.sync_sql_source_to_target.starts_with("DELETE")));
+    }}
