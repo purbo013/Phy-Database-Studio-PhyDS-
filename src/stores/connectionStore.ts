@@ -37,6 +37,43 @@ export const useConnectionStore = defineStore('connections', () => {
   const initializing = ref<boolean>(true);
   const explorerCache = ref<Record<string, SessionExplorerCache>>({});
 
+  function loadSavedFailed(): Record<string, { message: string; at: string }> {
+    try {
+      const raw = localStorage.getItem('phyds:failedConnections');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  }
+
+  const failedConnections = ref<Record<string, { message: string; at: string }>>(loadSavedFailed());
+
+  function persistFailed() {
+    try {
+      localStorage.setItem('phyds:failedConnections', JSON.stringify(failedConnections.value));
+    } catch {
+      // ignore
+    }
+  }
+
+  function clearFailedConnection(profileId: string) {
+    if (failedConnections.value[profileId]) {
+      const next = { ...failedConnections.value };
+      delete next[profileId];
+      failedConnections.value = next;
+      persistFailed();
+    }
+  }
+
+  function clearAllFailedConnections() {
+    failedConnections.value = {};
+    persistFailed();
+  }
+
   const activeSession = computed<ActiveSessionInfo | null>(
     () => sessions.value.find((s) => s.sessionId === activeSessionId.value) ?? null,
   );
@@ -108,6 +145,7 @@ export const useConnectionStore = defineStore('connections', () => {
       await disconnect(m.sessionId);
     }
     await backendApi.deleteConnectionProfile(profileId, deleteCredentials);
+    clearFailedConnection(profileId);
     profiles.value = await backendApi.listConnectionProfiles();
   }
 
@@ -121,6 +159,7 @@ export const useConnectionStore = defineStore('connections', () => {
         return existing;
       }
       const session = await backendApi.connectProfile(profileId);
+      clearFailedConnection(profileId);
       sessions.value.push(session);
       selectSession(session.sessionId);
       await loadDatabases(session.sessionId, true);
@@ -133,6 +172,11 @@ export const useConnectionStore = defineStore('connections', () => {
       return session;
     } catch (e) {
       const err = normalizeAppError(e);
+      failedConnections.value = {
+        ...failedConnections.value,
+        [profileId]: { message: err.message, at: new Date().toISOString() },
+      };
+      persistFailed();
       toasts.push({
         kind: 'error',
         title: err.message,
@@ -252,6 +296,9 @@ export const useConnectionStore = defineStore('connections', () => {
     connectingProfileId,
     initializing,
     explorerCache,
+    failedConnections,
+    clearFailedConnection,
+    clearAllFailedConnections,
     loadAll,
     selectSession,
     saveProfile,

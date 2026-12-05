@@ -416,6 +416,18 @@ pub async fn dispatch_rpc_command(
             let input: ConnectionInput = arg_req(&args, "input")?;
             to_json(state.store.save_profile(input, &state.vault).await?)
         }
+        "export_connections_encrypted" => {
+            let master_password: String = arg_req(&args, "masterPassword")?;
+            to_json(export_connections_encrypted_internal(&state, &master_password).await?)
+        }
+        "import_connections_encrypted" => {
+            let payload_json: String = arg_req(&args, "payloadJson")?;
+            let master_password: String = arg_req(&args, "masterPassword")?;
+            to_json(
+                import_connections_encrypted_internal(&state, &payload_json, &master_password)
+                    .await?,
+            )
+        }
         "duplicate_connection_profile" => {
             let profile_id: String = arg_req(&args, "profileId")?;
             to_json(state.store.duplicate_profile(&profile_id).await?)
@@ -1905,4 +1917,213 @@ pub async fn delete_workspace_session(
     id: String,
 ) -> AppResult<()> {
     state.store.delete_workspace_session(&id).await
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedGroupEntry {
+    name: String,
+    color: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedProfileEntry {
+    group_name: Option<String>,
+    input: ConnectionInput,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedConnectionsPayload {
+    groups: Vec<EncryptedGroupEntry>,
+    profiles: Vec<EncryptedProfileEntry>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConnectionsSummary {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+async fn export_connections_encrypted_internal(
+    state: &Arc<AppState>,
+    master_password: &str,
+) -> AppResult<String> {
+    let groups = state.store.list_groups().await?;
+    let profiles = state.store.list_profiles().await?;
+    let group_name_by_id: std::collections::HashMap<String, String> = groups
+        .iter()
+        .map(|g| (g.id.clone(), g.name.clone()))
+        .collect();
+
+    let mut enc_profiles = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let db_password = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::DbPassword)?;
+        let ssh_password = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::SshPassword)?;
+        let ssh_passphrase = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::SshPassphrase)?;
+        let jump_secret = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::JumpSecret)?;
+
+        let group_name = p
+            .group_id
+            .as_ref()
+            .and_then(|gid| group_name_by_id.get(gid).cloned());
+
+        enc_profiles.push(EncryptedProfileEntry {
+            group_name,
+            input: ConnectionInput {
+                id: None,
+                name: p.name,
+                group_id: None,
+                color: p.color,
+                is_favorite: p.is_favorite,
+                engine: p.engine,
+                host: p.host,
+                port: p.port,
+                username: p.username,
+                db_password,
+                clear_db_password: None,
+                default_database: p.default_database,
+                file_path: p.file_path,
+                create_if_missing: Some(p.create_if_missing),
+                ssl_mode: p.ssl_mode,
+                ssl_ca_cert_path: p.ssl_ca_cert_path,
+                charset: p.charset,
+                connect_timeout_secs: Some(p.connect_timeout_secs),
+                query_timeout_secs: Some(p.query_timeout_secs),
+                read_only: p.read_only,
+                confirm_destructive: p.confirm_destructive,
+                ssh: p.ssh,
+                ssh_password,
+                ssh_passphrase,
+                jump_secret,
+                options: Some(p.options),
+            },
+        });
+    }
+
+    let payload = EncryptedConnectionsPayload {
+        groups: groups
+            .into_iter()
+            .map(|g| EncryptedGroupEntry {
+                name: g.name,
+                color: g.color.unwrap_or_else(|| "#64748b".to_string()),
+            })
+            .collect(),
+        profiles: enc_profiles,
+    };
+
+    let plaintext = serde_json::to_vec(&payload).map_err(|e| {
+        AppError::new(
+            ErrorCategory::InternalError,
+            "Failed to serialize connection backup",
+        )
+        .with_detail(e.to_string())
+    })?;
+    let envelope = crate::security::encrypt_backup_payload(&plaintext, master_password)?;
+    serde_json::to_string_pretty(&envelope).map_err(|e| {
+        AppError::new(
+            ErrorCategory::InternalError,
+            "Failed to serialize encrypted envelope",
+        )
+        .with_detail(e.to_string())
+    })
+}
+
+async fn import_connections_encrypted_internal(
+    state: &Arc<AppState>,
+    payload_json: &str,
+    master_password: &str,
+) -> AppResult<ImportConnectionsSummary> {
+    let envelope: crate::security::EncryptedBackupEnvelope = serde_json::from_str(payload_json)
+        .map_err(|_| AppError::validation("Invalid encrypted backup JSON file."))?;
+    let plaintext = crate::security::decrypt_backup_payload(&envelope, master_password)?;
+    let decoded: EncryptedConnectionsPayload = serde_json::from_slice(&plaintext).map_err(|_| {
+        AppError::validation("Decrypted backup payload is malformed.")
+    })?;
+
+    let existing_groups = state.store.list_groups().await?;
+    let mut group_id_by_name: std::collections::HashMap<String, String> = existing_groups
+        .into_iter()
+        .map(|g| (g.name.to_lowercase(), g.id))
+        .collect();
+
+    for g in decoded.groups {
+        let key = g.name.trim().to_lowercase();
+        if !key.is_empty() && !group_id_by_name.contains_key(&key) {
+            let saved = state
+                .store
+                .save_group(None, g.name.trim().to_string(), Some(g.color))
+                .await?;
+            group_id_by_name.insert(key, saved.id);
+        }
+    }
+
+    let existing_profiles = state.store.list_profiles().await?;
+    let mut existing_keys: std::collections::HashSet<String> = existing_profiles
+        .into_iter()
+        .map(|p| {
+            format!(
+                "{}|{:?}|{}|{}|{}",
+                p.name.to_lowercase(),
+                p.engine,
+                p.host,
+                p.port,
+                p.file_path.unwrap_or_default()
+            )
+        })
+        .collect();
+
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    for mut entry in decoded.profiles {
+        let dedup = format!(
+            "{}|{:?}|{}|{}|{}",
+            entry.input.name.to_lowercase(),
+            entry.input.engine,
+            entry.input.host,
+            entry.input.port,
+            entry.input.file_path.as_deref().unwrap_or("")
+        );
+        if existing_keys.contains(&dedup) {
+            skipped += 1;
+            continue;
+        }
+        entry.input.id = None;
+        entry.input.group_id = entry
+            .group_name
+            .as_deref()
+            .and_then(|n| group_id_by_name.get(&n.trim().to_lowercase()).cloned());
+        state.store.save_profile(entry.input, &state.vault).await?;
+        existing_keys.insert(dedup);
+        imported += 1;
+    }
+
+    Ok(ImportConnectionsSummary { imported, skipped })
+}
+
+#[tauri::command]
+pub async fn export_connections_encrypted(
+    state: State<'_, Arc<AppState>>,
+    master_password: String,
+) -> AppResult<String> {
+    export_connections_encrypted_internal(&state, &master_password).await
+}
+
+#[tauri::command]
+pub async fn import_connections_encrypted(
+    state: State<'_, Arc<AppState>>,
+    payload_json: String,
+    master_password: String,
+) -> AppResult<ImportConnectionsSummary> {
+    import_connections_encrypted_internal(&state, &payload_json, &master_password).await
 }

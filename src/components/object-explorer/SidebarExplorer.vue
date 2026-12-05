@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -53,6 +54,7 @@ const workspaceStore = useWorkspaceStore();
 const toasts = useToastStore();
 
 const filterQuery = ref('');
+const connectionTab = ref<'all' | 'active' | 'failed' | 'ssh'>('all');
 const collapsedGroups = reactive<Record<string, boolean>>({});
 const expandedSessions = reactive<Record<string, boolean>>({});
 const expandedDbs = reactive<Record<string, boolean>>({});
@@ -162,7 +164,8 @@ function profileMatchesSelf(p: ConnectionProfile): boolean {
     has(p.engine) ||
     has(p.filePath) ||
     has(p.defaultDatabase) ||
-    has(p.username)
+    has(p.username) ||
+    (p.ssh?.enabled && (has('ssh') || has(p.ssh.host)))
   );
 }
 
@@ -182,9 +185,29 @@ function profileHasDescendantMatch(p: ConnectionProfile): boolean {
   return cache.databases.some((d) => has(d.name) || dbHasObjectMatch(s.sessionId, d.name));
 }
 
+const activeCount = computed(() =>
+  connStore.profiles.filter((p) => connStore.sessions.some((s) => s.profileId === p.id)).length,
+);
+
+const failedCount = computed(() =>
+  connStore.profiles.filter((p) => Boolean(connStore.failedConnections[p.id])).length,
+);
+
+const sshCount = computed(() =>
+  connStore.profiles.filter((p) => Boolean(p.ssh?.enabled)).length,
+);
+
 const filteredProfiles = computed(() => {
-  if (!searchTerm.value) return connStore.profiles;
-  return connStore.profiles.filter(
+  let list = connStore.profiles;
+  if (connectionTab.value === 'active') {
+    list = list.filter((p) => connStore.sessions.some((s) => s.profileId === p.id));
+  } else if (connectionTab.value === 'failed') {
+    list = list.filter((p) => Boolean(connStore.failedConnections[p.id]));
+  } else if (connectionTab.value === 'ssh') {
+    list = list.filter((p) => Boolean(p.ssh?.enabled));
+  }
+  if (!searchTerm.value) return list;
+  return list.filter(
     (p) => profileMatchesSelf(p) || profileHasDescendantMatch(p),
   );
 });
@@ -527,6 +550,60 @@ async function confirmDeleteNow() {
     <!-- Explorer Progress Strip -->
     <IndeterminateBar :active="anyExplorerBusy" />
 
+    <!-- Connection Filter Tabs -->
+    <div class="px-2 pt-2 pb-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 text-[10px]">
+      <button
+        type="button"
+        class="px-2 py-1 rounded-md font-semibold transition flex-1 text-center"
+        :class="
+          connectionTab === 'all'
+            ? 'bg-blue-600 text-white'
+            : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+        "
+        @click="connectionTab = 'all'"
+      >
+        All ({{ connStore.profiles.length }})
+      </button>
+      <button
+        type="button"
+        class="px-2 py-1 rounded-md font-semibold transition flex-1 text-center"
+        :class="
+          connectionTab === 'active'
+            ? 'bg-emerald-600 text-white'
+            : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+        "
+        @click="connectionTab = 'active'"
+      >
+        Active ({{ activeCount }})
+      </button>
+      <button
+        type="button"
+        class="px-2 py-1 rounded-md font-semibold transition flex-1 text-center"
+        :class="
+          connectionTab === 'failed'
+            ? 'bg-rose-600 text-white'
+            : failedCount > 0
+              ? 'bg-rose-500/15 text-rose-500 hover:bg-rose-500/25'
+              : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+        "
+        @click="connectionTab = 'failed'"
+      >
+        Failed ({{ failedCount }})
+      </button>
+      <button
+        type="button"
+        class="px-2 py-1 rounded-md font-semibold transition flex-1 text-center"
+        :class="
+          connectionTab === 'ssh'
+            ? 'bg-cyan-600 text-white'
+            : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+        "
+        @click="connectionTab = 'ssh'"
+      >
+        SSH ({{ sshCount }})
+      </button>
+    </div>
+
     <!-- Search Bar -->
     <div class="p-2 border-b border-slate-200 dark:border-slate-800">
       <div class="relative">
@@ -576,12 +653,49 @@ async function confirmDeleteNow() {
       </div>
 
       <div
+        v-else-if="filteredProfiles.length === 0 && connectionTab !== 'all'"
+        class="p-6 text-center text-slate-500 space-y-2"
+      >
+        <Database class="w-8 h-8 mx-auto opacity-40" />
+        <p class="font-medium">
+          {{
+            connectionTab === 'active'
+              ? 'No active connections'
+              : connectionTab === 'failed'
+                ? 'No failed connections'
+                : 'No SSH connections'
+          }}
+        </p>
+        <button
+          type="button"
+          class="text-[11px] text-blue-500 hover:underline"
+          @click="connectionTab = 'all'"
+        >
+          Show all connections
+        </button>
+      </div>
+
+      <div
         v-else-if="filteredProfiles.length === 0"
         class="p-6 text-center text-slate-500 space-y-2"
       >
         <Database class="w-8 h-8 mx-auto opacity-40" />
         <p class="font-medium">No saved connections</p>
         <p class="text-[11px]">Add MySQL, MariaDB, PostgreSQL, or SQLite to begin.</p>
+      </div>
+
+      <div
+        v-if="connectionTab === 'failed' && failedCount > 0"
+        class="px-2 py-1 flex items-center justify-between text-[10px] text-rose-500 bg-rose-500/10 rounded-md"
+      >
+        <span>{{ failedCount }} connection(s) failed recently</span>
+        <button
+          type="button"
+          class="underline hover:text-rose-400 font-semibold"
+          @click="connStore.clearAllFailedConnections()"
+        >
+          Clear All
+        </button>
       </div>
 
       <div v-for="grp in groupedProfiles" :key="grp.id" class="space-y-0.5 pt-2 first:pt-0">
@@ -612,6 +726,8 @@ async function confirmDeleteNow() {
               ? 'border-blue-500/60 bg-blue-500/15 text-blue-600 dark:text-blue-300 animate-pulse'
               : sessionForProfile(prof.id)?.sessionId === connStore.activeSessionId
               ? 'border-transparent bg-blue-500/15 text-blue-700 dark:text-blue-300'
+              : connStore.failedConnections[prof.id]
+              ? 'border-rose-500/35 bg-rose-500/5 hover:bg-rose-500/10'
               : 'border-transparent hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
           "
           @click="toggleProfileConnection(prof)"
@@ -635,13 +751,68 @@ async function confirmDeleteNow() {
               v-if="sessionForProfile(prof.id)"
               class="w-3.5 h-3.5 text-emerald-500 shrink-0"
             />
+            <AlertTriangle
+              v-else-if="connStore.failedConnections[prof.id]"
+              :title="`Last connection failed: ${connStore.failedConnections[prof.id].message}`"
+              class="w-3.5 h-3.5 text-rose-500 shrink-0"
+            />
             <Plug v-else class="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <div class="min-w-0 leading-tight">
-              <div class="truncate font-medium">{{ prof.name }}</div>
-              <div class="truncate text-[10px] font-normal text-slate-400">
-                {{ engineLabel(prof.engine) }}
-                <span v-if="prof.engine === 'sqlite'">· {{ (prof.filePath ?? '').split(/[\\/]/).pop() }}</span>
-                <span v-else>· {{ prof.host }}:{{ prof.port }}</span>
+              <div class="truncate font-medium flex items-center gap-1">
+                <span class="truncate">{{ prof.name }}</span>
+                <span
+                  v-if="connStore.failedConnections[prof.id] && !sessionForProfile(prof.id)"
+                  :title="connStore.failedConnections[prof.id].message"
+                  class="px-1 py-0 rounded bg-rose-500/15 text-rose-500 text-[9px] font-bold uppercase shrink-0"
+                >
+                  Failed
+                </span>
+              </div>
+              <div
+                class="truncate text-[10px] font-normal text-slate-400 flex items-center gap-1"
+                :title="
+                  prof.ssh?.enabled
+                    ? `SSH Tunnel via ${prof.ssh.host}:${prof.ssh.port} → ${prof.host}:${prof.port}`
+                    : prof.engine === 'sqlite'
+                      ? (prof.filePath ?? '')
+                      : `${prof.host}:${prof.port}`
+                "
+              >
+                <span>{{ engineLabel(prof.engine) }}</span>
+                <span
+                  v-if="prof.ssh?.enabled"
+                  class="px-1 rounded bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-semibold text-[9px] shrink-0"
+                >
+                  SSH
+                </span>
+                <span
+                  v-else-if="prof.engine === 'sqlite'"
+                  class="px-1 rounded bg-slate-500/15 text-slate-500 dark:text-slate-400 font-semibold text-[9px] shrink-0"
+                >
+                  File
+                </span>
+                <span
+                  v-else-if="prof.sslMode !== 'disable' && prof.sslMode !== 'prefer'"
+                  class="px-1 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-semibold text-[9px] shrink-0"
+                >
+                  SSL
+                </span>
+                <span
+                  v-else
+                  class="px-1 rounded bg-slate-500/15 text-slate-500 dark:text-slate-400 font-semibold text-[9px] shrink-0"
+                >
+                  Direct
+                </span>
+                <span v-if="prof.engine === 'sqlite'" class="truncate">· {{ (prof.filePath ?? '').split(/[\\/]/).pop() }}</span>
+                <span v-else-if="prof.ssh?.enabled" class="truncate">· {{ prof.ssh.host }}</span>
+                <span v-else class="truncate">· {{ prof.host }}:{{ prof.port }}</span>
+              </div>
+              <div
+                v-if="connectionTab === 'failed' && connStore.failedConnections[prof.id]"
+                class="truncate text-[10px] text-rose-500/90 mt-0.5"
+                :title="connStore.failedConnections[prof.id].message"
+              >
+                {{ connStore.failedConnections[prof.id].message }}
               </div>
             </div>
             <span

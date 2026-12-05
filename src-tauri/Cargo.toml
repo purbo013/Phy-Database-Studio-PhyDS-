@@ -53,6 +53,10 @@ regex = "1"
 dirs = "5"
 base64 = "0.22"
 sha2 = "0.10"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hmac = "0.12"
+rand = "0.8"
 csv = "1.3"
 flate2 = "1.0"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

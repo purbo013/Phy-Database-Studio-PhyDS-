@@ -264,6 +264,7 @@ impl LocalStore {
 
         if group_count == 0 {
             for (idx, (name, color)) in [
+                ("Localhost", "#3b82f6"),
                 ("Development", "#10b981"),
                 ("Staging", "#f59e0b"),
                 ("Production", "#ef4444"),
@@ -278,6 +279,22 @@ impl LocalStore {
                 .bind(name)
                 .bind(color)
                 .bind(idx as i32)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::from_sqlx(e, "local-sqlite"))?;
+            }
+        } else {
+            let has_localhost: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM connection_groups WHERE LOWER(name) = 'localhost'",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::from_sqlx(e, "local-sqlite"))?;
+            if has_localhost == 0 {
+                sqlx::query(
+                    "INSERT INTO connection_groups (id, name, color, sort_order) VALUES (?, 'Localhost', '#3b82f6', -1)",
+                )
+                .bind(Uuid::new_v4().to_string())
                 .execute(&self.pool)
                 .await
                 .map_err(|e| AppError::from_sqlx(e, "local-sqlite"))?;

@@ -109,6 +109,8 @@ export function normalizeAppError(err: unknown): StructuredAppError {
 const CMD_LABELS: Record<string, string> = {
   list_connection_profiles: 'Loading saved connections…',
   save_connection_profile: 'Saving connection profile…',
+  export_connections_encrypted: 'Encrypting connection backup…',
+  import_connections_encrypted: 'Decrypting & importing connections…',
   duplicate_connection_profile: 'Duplicating connection profile…',
   delete_connection_profile: 'Deleting connection profile…',
   test_ssh_config: 'Testing SSH tunnel…',
@@ -223,6 +225,13 @@ export const backendApi = {
   listConnectionProfiles: () => callBackend<ConnectionProfile[]>('list_connection_profiles'),
   saveConnectionProfile: (input: ConnectionInput) =>
     callBackend<ConnectionProfile>('save_connection_profile', { input }),
+  exportConnectionsEncrypted: (masterPassword: string) =>
+    callBackend<string>('export_connections_encrypted', { masterPassword }),
+  importConnectionsEncrypted: (payloadJson: string, masterPassword: string) =>
+    callBackend<{ imported: number; skipped: number }>('import_connections_encrypted', {
+      payloadJson,
+      masterPassword,
+    }),
   duplicateConnectionProfile: (profileId: string) =>
     callBackend<ConnectionProfile>('duplicate_connection_profile', { profileId }),
   deleteConnectionProfile: (profileId: string, deleteCredentials: boolean) =>

@@ -53,6 +53,7 @@ pub struct PlannedCol {
     pub auto_inc: bool,
     pub primary_key: bool,
     pub kind: Kind,
+    pub default_expr: Option<String>,
 }
 
 fn family(e: DatabaseEngine) -> u8 {
@@ -316,6 +317,11 @@ pub fn map_column(
     }
 
     let is_blob = kind == Kind::Blob;
+    let default_expr = if col.is_auto_increment || is_blob {
+        None
+    } else {
+        translate_portable_default(col.default_value.as_deref(), tgt, &kind)
+    };
     (
         PlannedCol {
             name: col.name.clone(),
@@ -324,9 +330,102 @@ pub fn map_column(
             auto_inc: col.is_auto_increment && !is_blob,
             primary_key: col.is_primary_key,
             kind,
+            default_expr,
         },
         warnings,
     )
+}
+
+fn translate_portable_default(
+    raw: Option<&str>,
+    tgt: DatabaseEngine,
+    kind: &Kind,
+) -> Option<String> {
+    let mut s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip outer parens commonly added by MSSQL/Postgres (e.g. `((0))` or `('active')`)
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim();
+    }
+    // Strip Postgres type cast suffix like `'active'::character varying`
+    if let Some((head, _)) = s.split_once("::") {
+        s = head.trim();
+    }
+    let upper = s.to_uppercase();
+    if upper == "NULL" {
+        return None;
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP()" | "NOW()" | "GETDATE()" | "SYSDATETIME()"
+    ) {
+        return Some(match tgt {
+            DatabaseEngine::Mssql => "GETDATE()".into(),
+            _ => "CURRENT_TIMESTAMP".into(),
+        });
+    }
+    if upper == "TRUE" || upper == "FALSE" {
+        let b = upper == "TRUE";
+        return Some(bool_lit(tgt, b));
+    }
+    if *kind == Kind::Bool && (s == "0" || s == "1") {
+        return Some(bool_lit(tgt, s == "1"));
+    }
+    // Pure numeric literal
+    if s.parse::<f64>().is_ok() {
+        return Some(s.to_string());
+    }
+    // Single-quoted string literal (avoid engine function calls)
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        if !inner.contains('\'') || inner.replace("''", "").find('\'').is_none() {
+            return Some(if tgt == DatabaseEngine::Mssql {
+                format!("N{}", s)
+            } else {
+                s.to_string()
+            });
+        }
+    }
+    None
+}
+
+/// Builds `CREATE [UNIQUE] INDEX` statements for non-PK indexes.
+pub fn build_index_ddls(
+    tgt: DatabaseEngine,
+    fq_name: &str,
+    indexes: &[crate::models::IndexInfo],
+    cols: &[PlannedCol],
+) -> Vec<String> {
+    let blob_cols: std::collections::HashSet<&str> = cols
+        .iter()
+        .filter(|c| c.kind == Kind::Blob)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut out = Vec::new();
+    for idx in indexes {
+        if idx.is_primary || idx.columns.is_empty() || idx.name.trim().is_empty() {
+            continue;
+        }
+        if idx.columns.iter().any(|c| blob_cols.contains(c.as_str())) {
+            continue;
+        }
+        let unique = if idx.is_unique { "UNIQUE " } else { "" };
+        let col_list: Vec<String> = idx
+            .columns
+            .iter()
+            .map(|c| quote_ident(c, tgt))
+            .collect();
+        out.push(format!(
+            "CREATE {}INDEX {} ON {} ({});",
+            unique,
+            quote_ident(idx.name.trim(), tgt),
+            fq_name,
+            col_list.join(", ")
+        ));
+    }
+    out
 }
 
 /// Builds a `CREATE TABLE` statement in the target dialect.
@@ -387,6 +486,11 @@ pub fn build_create_table(
                 d
             }
         };
+        if let Some(ref dflt) = c.default_expr {
+            if !c.auto_inc {
+                def.push_str(&format!(" DEFAULT {}", dflt));
+            }
+        }
         def.insert_str(0, "  ");
         lines.push(def);
     }
@@ -465,6 +569,8 @@ fn clear_table_sql(engine: DatabaseEngine, fq: &str) -> String {
 struct TablePlan {
     plan: TableTransferPlan,
     cols: Vec<PlannedCol>,
+    index_ddls: Vec<String>,
+    create_table_ddl: String,
     source_structure: crate::models::TableStructure,
     target_ref: TableRef,
 }
@@ -550,7 +656,18 @@ async fn plan_table(
     }
 
     let fq = qualified_table_name(&target_ref, tgt_engine);
-    let ddl = build_create_table(tgt_engine, &fq, &cols, &structure.primary_key_columns);
+    let create_table_ddl = build_create_table(tgt_engine, &fq, &cols, &structure.primary_key_columns);
+    let indexes = src
+        .driver_session
+        .get_table_indexes(&src_ref)
+        .await
+        .unwrap_or_default();
+    let index_ddls = build_index_ddls(tgt_engine, &fq, &indexes, &cols);
+    let preview_ddl = if index_ddls.is_empty() {
+        create_table_ddl.clone()
+    } else {
+        format!("{}\n{}", create_table_ddl, index_ddls.join("\n"))
+    };
 
     Ok(TablePlan {
         plan: TableTransferPlan {
@@ -558,10 +675,12 @@ async fn plan_table(
             target_table: target_ref.table.clone(),
             estimated_rows: estimates.get(&spec.source_table).copied(),
             columns: items,
-            generated_create_ddl: ddl,
+            generated_create_ddl: preview_ddl,
             warnings,
         },
         cols,
+        index_ddls,
+        create_table_ddl,
         source_structure: structure,
         target_ref,
     })
@@ -686,8 +805,14 @@ async fn transfer_one(
     }
     if !exists && (req.mode != DataTransferMode::DataOnly || req.create_target_if_missing) {
         tgt.driver_session
-            .execute_query(&tp.plan.generated_create_ddl, &opts, cancel.clone())
+            .execute_query(&tp.create_table_ddl, &opts, cancel.clone())
             .await?;
+        for idx_sql in &tp.index_ddls {
+            let _ = tgt
+                .driver_session
+                .execute_query(idx_sql, &opts, cancel.clone())
+                .await;
+        }
         log.schema_created = true;
         exists = true;
     }
@@ -990,6 +1115,7 @@ mod tests {
                 auto_inc: true,
                 primary_key: true,
                 kind: Kind::Int,
+                default_expr: None,
             },
             PlannedCol {
                 name: "label".into(),
@@ -998,6 +1124,7 @@ mod tests {
                 auto_inc: false,
                 primary_key: false,
                 kind: Kind::Varchar(50),
+                default_expr: Some("'untitled'".into()),
             },
         ];
         let pks = vec!["id".to_string()];
@@ -1031,5 +1158,41 @@ mod tests {
             sql_literal(DatabaseEngine::Sqlite, &Value::Bool(false), false),
             "0"
         );
+    }
+
+    #[test]
+    fn portable_defaults_and_indexes() {
+        assert_eq!(
+            translate_portable_default(Some("NOW()"), DatabaseEngine::Mssql, &Kind::DateTime),
+            Some("GETDATE()".into())
+        );
+        assert_eq!(
+            translate_portable_default(Some("'active'::character varying"), DatabaseEngine::Mysql, &Kind::Varchar(20)),
+            Some("'active'".into())
+        );
+        assert_eq!(
+            translate_portable_default(Some("nextval('seq')"), DatabaseEngine::Mysql, &Kind::Int),
+            None
+        );
+
+        let cols = vec![PlannedCol {
+            name: "email".into(),
+            ty: "VARCHAR(100)".into(),
+            nullable: false,
+            auto_inc: false,
+            primary_key: false,
+            kind: Kind::Varchar(100),
+            default_expr: None,
+        }];
+        let idxs = vec![crate::models::IndexInfo {
+            name: "idx_users_email".into(),
+            columns: vec!["email".into()],
+            is_unique: true,
+            is_primary: false,
+            index_type: None,
+        }];
+        let ddls = build_index_ddls(DatabaseEngine::Postgres, "\"users\"", &idxs, &cols);
+        assert_eq!(ddls.len(), 1);
+        assert_eq!(ddls[0], "CREATE UNIQUE INDEX \"idx_users_email\" ON \"users\" (\"email\");");
     }
 }

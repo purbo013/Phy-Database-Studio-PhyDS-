@@ -2,7 +2,15 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
+use hmac::Hmac;
+use pbkdf2::pbkdf2;
+use rand::RngCore;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use crate::error::{AppError, AppResult, ErrorCategory};
 
@@ -246,6 +254,106 @@ pub fn validate_safe_file_path(raw: &str) -> AppResult<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedBackupEnvelope {
+    pub format: String,
+    pub version: u32,
+    pub kdf: String,
+    pub iterations: u32,
+    pub cipher: String,
+    pub salt: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+const BACKUP_KDF_ITERATIONS: u32 = 100_000;
+
+/// Encrypts a JSON backup payload with AES-256-GCM using a PBKDF2-HMAC-SHA256 derived key.
+pub fn encrypt_backup_payload(
+    plaintext: &[u8],
+    master_password: &str,
+) -> AppResult<EncryptedBackupEnvelope> {
+    if master_password.len() < 4 {
+        return Err(AppError::validation(
+            "Master password must be at least 4 characters long.",
+        ));
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut key = [0u8; 32];
+    pbkdf2::<Hmac<Sha256>>(
+        master_password.as_bytes(),
+        &salt,
+        BACKUP_KDF_ITERATIONS,
+        &mut key,
+    )
+    .map_err(|_| AppError::new(ErrorCategory::InternalError, "Key derivation failed"))?;
+
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| AppError::new(ErrorCategory::InternalError, "Cipher init failed"))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| AppError::new(ErrorCategory::InternalError, "Encryption failed"))?;
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(EncryptedBackupEnvelope {
+        format: "phyds-connections-encrypted".into(),
+        version: 1,
+        kdf: "PBKDF2-HMAC-SHA256".into(),
+        iterations: BACKUP_KDF_ITERATIONS,
+        cipher: "AES-256-GCM".into(),
+        salt: b64.encode(salt),
+        nonce: b64.encode(nonce_bytes),
+        ciphertext: b64.encode(ciphertext),
+    })
+}
+
+/// Decrypts an `EncryptedBackupEnvelope` using the user's master password.
+pub fn decrypt_backup_payload(
+    envelope: &EncryptedBackupEnvelope,
+    master_password: &str,
+) -> AppResult<Vec<u8>> {
+    if envelope.format != "phyds-connections-encrypted" {
+        return Err(AppError::validation("Unsupported encrypted backup format."));
+    }
+    if master_password.is_empty() {
+        return Err(AppError::validation("Master password is required."));
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let salt = b64
+        .decode(&envelope.salt)
+        .map_err(|_| AppError::validation("Corrupted backup salt."))?;
+    let nonce_bytes = b64
+        .decode(&envelope.nonce)
+        .map_err(|_| AppError::validation("Corrupted backup nonce."))?;
+    let ciphertext = b64
+        .decode(&envelope.ciphertext)
+        .map_err(|_| AppError::validation("Corrupted backup ciphertext."))?;
+    if nonce_bytes.len() != 12 {
+        return Err(AppError::validation("Invalid backup nonce length."));
+    }
+
+    let iters = envelope.iterations.clamp(10_000, 1_000_000);
+    let mut key = [0u8; 32];
+    pbkdf2::<Hmac<Sha256>>(master_password.as_bytes(), &salt, iters, &mut key)
+        .map_err(|_| AppError::new(ErrorCategory::InternalError, "Key derivation failed"))?;
+
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| AppError::new(ErrorCategory::InternalError, "Cipher init failed"))?;
+    cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+        .map_err(|_| {
+            AppError::new(
+                ErrorCategory::AuthenticationFailed,
+                "Wrong master password or corrupted encrypted backup file.",
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +398,19 @@ mod tests {
     fn test_validate_safe_file_path_rejects_traversal() {
         assert!(validate_safe_file_path("../etc/passwd").is_err());
         assert!(validate_safe_file_path("C:\\data\\mydb.sqlite").is_ok());
+    }
+
+    #[test]
+    fn test_encrypted_backup_roundtrip_and_wrong_password() {
+        let payload = br#"{"profiles":[{"name":"prod","dbPassword":"secret"}]}"#;
+        let env = encrypt_backup_payload(payload, "my-master-key").unwrap();
+        assert_eq!(env.format, "phyds-connections-encrypted");
+        assert!(!env.ciphertext.contains("secret"));
+
+        let plain = decrypt_backup_payload(&env, "my-master-key").unwrap();
+        assert_eq!(plain, payload);
+
+        let wrong = decrypt_backup_payload(&env, "wrong-key");
+        assert!(wrong.is_err());
     }
 }

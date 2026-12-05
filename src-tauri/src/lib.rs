@@ -100,6 +100,8 @@ pub fn run() {
             commands::delete_connection_group,
             commands::list_connection_profiles,
             commands::save_connection_profile,
+            commands::export_connections_encrypted,
+            commands::import_connections_encrypted,
             commands::duplicate_connection_profile,
             commands::delete_connection_profile,
             commands::test_ssh_config,
