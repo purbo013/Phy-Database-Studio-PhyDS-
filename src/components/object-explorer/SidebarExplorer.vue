@@ -24,6 +24,7 @@ import {
   Trash2,
   Unplug,
   Wrench,
+  X,
   Zap,
 } from 'lucide-vue-next';
 import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
@@ -404,6 +405,9 @@ async function submitDropObject() {
     const { session, kind, name, database, schema } = confirmDropObject.value;
     await backendApi.dropDatabaseObject(session.sessionId, kind, name, database, schema);
     if (kind === 'database') {
+      if (connStore.activeSessionId === session.sessionId && connStore.activeDatabase === name) {
+        connStore.activeDatabase = null;
+      }
       await connStore.loadDatabases(session.sessionId, true);
     } else {
       await connStore.loadObjects(session.sessionId, database, schema ?? database, true);
@@ -482,8 +486,17 @@ async function confirmDeleteNow() {
           v-model="filterQuery"
           type="text"
           placeholder="Search connections, databases, or tables..."
-          class="w-full pl-8 pr-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-surface-850 border border-slate-200 dark:border-slate-700/80 focus:outline-none focus:border-blue-500"
+          class="w-full pl-8 pr-7 py-1.5 rounded-md text-xs bg-white dark:bg-surface-850 border border-slate-200 dark:border-slate-700/80 focus:outline-none focus:border-blue-500"
         />
+        <button
+          v-if="filterQuery"
+          type="button"
+          title="Clear search"
+          class="absolute right-1.5 top-1.5 p-0.5 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70"
+          @click="filterQuery = ''"
+        >
+          <X class="w-3.5 h-3.5" />
+        </button>
       </div>
     </div>
 
@@ -522,10 +535,10 @@ async function confirmDeleteNow() {
         <p class="text-[11px]">Add MySQL, MariaDB, PostgreSQL, or SQLite to begin.</p>
       </div>
 
-      <div v-for="grp in groupedProfiles" :key="grp.id" class="space-y-0.5 pt-1 first:pt-0">
+      <div v-for="grp in groupedProfiles" :key="grp.id" class="space-y-0.5 pt-2 first:pt-0">
         <button
           type="button"
-          class="w-full flex items-center justify-between px-2 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+          class="w-full flex items-center justify-between px-2 py-1 border-b border-slate-200/80 dark:border-slate-800/80 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
           @click="collapsedGroups[grp.id] = !collapsedGroups[grp.id]"
         >
           <span class="flex items-center gap-1.5 min-w-0">
@@ -533,10 +546,9 @@ async function confirmDeleteNow() {
               :is="!collapsedGroups[grp.id] || searchTerm ? ChevronDown : ChevronRight"
               class="w-3 h-3 shrink-0"
             />
-            <Folder class="w-3 h-3 shrink-0" :style="{ color: grp.color }" />
             <span class="truncate">{{ grp.name }}</span>
           </span>
-          <span class="px-1.5 py-0.2 rounded-full bg-slate-200 dark:bg-slate-800 text-[9px] font-semibold">
+          <span class="text-[9px] font-semibold text-slate-400">
             {{ grp.profiles.length }}
           </span>
         </button>
@@ -727,6 +739,23 @@ async function confirmDeleteNow() {
                     @click="workspaceStore.openErdTab(sessionForProfile(prof.id)!.sessionId, db.name)"
                   >
                     <Network class="w-3 h-3 text-cyan-500" />
+                  </button>
+                  <button
+                    v-if="sessionForProfile(prof.id)!.capabilities.supportsDatabases"
+                    type="button"
+                    title="Drop Database"
+                    class="p-0.5 rounded hover:bg-rose-500/20 text-rose-500"
+                    @click="
+                      confirmDropObject = {
+                        session: sessionForProfile(prof.id)!,
+                        kind: 'database',
+                        name: db.name,
+                        database: null,
+                        schema: null,
+                      }
+                    "
+                  >
+                    <Trash2 class="w-3 h-3" />
                   </button>
                 </div>
                 <span v-if="db.sizeBytes" class="text-[10px] text-slate-400 ml-1">
@@ -1047,8 +1076,9 @@ async function confirmDeleteNow() {
           Drop {{ confirmDropObject.kind.toUpperCase() }} '{{ confirmDropObject.name }}'?
         </h3>
         <p class="text-slate-500">
-          This operation permanently removes <strong>{{ confirmDropObject.name }}</strong> and its data from
-          <code>{{ confirmDropObject.database ?? 'database' }}</code>.
+          This operation permanently removes <strong>{{ confirmDropObject.name }}</strong> and its data<template v-if="confirmDropObject.kind !== 'database'">
+            from <code>{{ confirmDropObject.database ?? 'database' }}</code>
+          </template>.
         </p>
         <div class="flex justify-end gap-2 pt-1">
           <button type="button" class="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700" @click="confirmDropObject = null">

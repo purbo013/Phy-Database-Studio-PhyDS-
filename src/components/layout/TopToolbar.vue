@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowLeftRight,
   Check,
   ChevronDown,
   Database,
   Download,
+  Eraser,
   FolderOpen,
   GitCompare,
   Layers,
@@ -21,6 +23,7 @@ import {
   Shield,
   ShieldCheck,
   Sun,
+  Trash2,
   Upload,
 } from 'lucide-vue-next';
 import { backendApi, normalizeAppError } from '@/services/api';
@@ -45,6 +48,111 @@ const toasts = useToastStore();
 const txBusy = ref(false);
 const toolsMenuOpen = ref(false);
 const toolsMenuRef = ref<HTMLElement | null>(null);
+const toolActionBusy = ref(false);
+const confirmToolAction = ref<{
+  kind: 'database' | 'table' | 'empty_database' | 'truncate_table';
+  title: string;
+  targetName: string;
+  database?: string | null;
+  schema?: string | null;
+} | null>(null);
+
+const isTableSelected = computed(
+  () => connStore.selectedObject?.kind === 'table' && Boolean(connStore.selectedObject.table),
+);
+
+const selectedTable = computed(() =>
+  isTableSelected.value ? connStore.selectedObject : null,
+);
+
+watch(
+  () => workspaceStore.activeTab,
+  (tab) => {
+    if (tab?.tableRef?.table) {
+      connStore.selectedObject = {
+        kind: 'table',
+        database: tab.tableRef.database ?? connStore.activeDatabase ?? '',
+        schema: tab.tableRef.schema ?? connStore.activeSchema ?? null,
+        table: tab.tableRef.table,
+      };
+    }
+  },
+);
+
+function requestToolAction(kind: 'database' | 'table' | 'empty_database' | 'truncate_table') {
+  toolsMenuOpen.value = false;
+  if (kind === 'truncate_table' || kind === 'table') {
+    const tbl = selectedTable.value;
+    if (!tbl?.table) return;
+    confirmToolAction.value = {
+      kind,
+      title:
+        kind === 'truncate_table'
+          ? `Truncate Table '${tbl.table}'?`
+          : `Delete Table '${tbl.table}'?`,
+      targetName: tbl.table,
+      database: tbl.database || connStore.activeDatabase,
+      schema: tbl.schema ?? connStore.activeSchema,
+    };
+    return;
+  }
+  const db = connStore.activeDatabase;
+  if (!db) return;
+  confirmToolAction.value = {
+    kind,
+    title:
+      kind === 'empty_database'
+        ? `Empty Database '${db}'?`
+        : `Delete Database '${db}'?`,
+    targetName: db,
+    database: kind === 'empty_database' ? db : null,
+    schema: kind === 'empty_database' ? connStore.activeSchema : null,
+  };
+}
+
+async function submitToolAction() {
+  if (!confirmToolAction.value || !connStore.activeSession) return;
+  toolActionBusy.value = true;
+  const sess = connStore.activeSession;
+  const { kind, targetName, database, schema } = confirmToolAction.value;
+  try {
+    await backendApi.dropDatabaseObject(
+      sess.sessionId,
+      kind,
+      targetName,
+      kind === 'database' ? null : (database ?? null),
+      schema ?? null,
+    );
+    if (kind === 'database') {
+      if (connStore.activeDatabase === targetName) {
+        connStore.activeDatabase = null;
+      }
+      if (connStore.selectedObject?.database === targetName) {
+        connStore.selectedObject = null;
+      }
+      await connStore.loadDatabases(sess.sessionId, true);
+      toasts.push({ kind: 'warning', title: `Deleted database '${targetName}'` });
+    } else if (kind === 'table') {
+      const db = database ?? connStore.activeDatabase;
+      if (db) {
+        await connStore.loadObjects(sess.sessionId, db, schema ?? db, true);
+      }
+      connStore.selectedObject = db ? { kind: 'database', database: db } : null;
+      toasts.push({ kind: 'warning', title: `Deleted table '${targetName}'` });
+    } else if (kind === 'empty_database') {
+      await connStore.loadDatabases(sess.sessionId, true);
+      await connStore.loadObjects(sess.sessionId, targetName, schema ?? targetName, true);
+      toasts.push({ kind: 'warning', title: `Emptied database '${targetName}'` });
+    } else {
+      toasts.push({ kind: 'warning', title: `Truncated table '${targetName}'` });
+    }
+    confirmToolAction.value = null;
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    toolActionBusy.value = false;
+  }
+}
 
 function handleDocumentClick(e: MouseEvent) {
   if (!toolsMenuOpen.value) return;
@@ -148,6 +256,11 @@ async function handleRollbackTx() {
         v-if="connStore.activeSession && activeDatabases.length > 0"
         v-model="connStore.activeDatabase"
         class="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-surface-850 px-2.5 py-1.5 text-xs font-mono min-w-[140px] focus:outline-none focus:border-blue-500"
+        @change="
+          connStore.selectedObject = connStore.activeDatabase
+            ? { kind: 'database', database: connStore.activeDatabase }
+            : null
+        "
       >
         <option v-for="db in activeDatabases" :key="db.name" :value="db.name">
           {{ db.name }}
@@ -303,7 +416,7 @@ async function handleRollbackTx() {
 
         <div
           v-if="toolsMenuOpen"
-          class="absolute right-0 mt-1.5 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-xl py-1 z-50 text-xs"
+          class="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-xl py-1 z-50 text-xs"
         >
           <button
             type="button"
@@ -372,6 +485,48 @@ async function handleRollbackTx() {
               <span>Begin Tx</span>
             </button>
           </template>
+
+          <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+          <button
+            type="button"
+            :disabled="!isTableSelected"
+            class="w-full px-3 py-2 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
+            @click="requestToolAction('truncate_table')"
+          >
+            <Eraser class="w-3.5 h-3.5 shrink-0" />
+            <span>Truncate Table</span>
+          </button>
+
+          <button
+            type="button"
+            :disabled="isTableSelected || !connStore.activeDatabase"
+            class="w-full px-3 py-2 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
+            @click="requestToolAction('empty_database')"
+          >
+            <Eraser class="w-3.5 h-3.5 shrink-0" />
+            <span>Empty Database</span>
+          </button>
+
+          <button
+            v-if="isTableSelected"
+            type="button"
+            class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+            @click="requestToolAction('table')"
+          >
+            <Trash2 class="w-3.5 h-3.5 shrink-0" />
+            <span>Delete Table</span>
+          </button>
+
+          <button
+            v-else
+            type="button"
+            :disabled="!connStore.activeDatabase || !connStore.activeSession.capabilities.supportsDatabases"
+            class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
+            @click="requestToolAction('database')"
+          >
+            <Trash2 class="w-3.5 h-3.5 shrink-0" />
+            <span>Delete Database</span>
+          </button>
         </div>
       </div>
 
@@ -412,4 +567,50 @@ async function handleRollbackTx() {
       </button>
     </div>
   </header>
+
+  <!-- Confirmation Modal for Destructive Tools Actions -->
+  <div
+    v-if="confirmToolAction"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+  >
+    <div class="w-full max-w-md rounded-xl border border-rose-500/40 bg-white dark:bg-surface-900 p-5 space-y-3 shadow-xl text-xs">
+      <h3 class="text-sm font-semibold text-rose-500 flex items-center gap-2">
+        <AlertTriangle class="w-4 h-4 shrink-0" />
+        {{ confirmToolAction.title }}
+      </h3>
+      <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+        <template v-if="confirmToolAction.kind === 'database'">
+          This operation permanently deletes database <strong>{{ confirmToolAction.targetName }}</strong> and all its objects and data.
+        </template>
+        <template v-else-if="confirmToolAction.kind === 'table'">
+          This operation permanently deletes table <strong>{{ confirmToolAction.targetName }}</strong> and all its data from <code>{{ confirmToolAction.database ?? 'database' }}</code>.
+        </template>
+        <template v-else-if="confirmToolAction.kind === 'empty_database'">
+          This operation permanently drops all tables and views inside database <strong>{{ confirmToolAction.targetName }}</strong>, leaving an empty database.
+        </template>
+        <template v-else>
+          This operation permanently removes all rows from table <strong>{{ confirmToolAction.targetName }}</strong>.
+        </template>
+      </p>
+      <div class="flex justify-end gap-2 pt-1">
+        <button
+          type="button"
+          class="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700"
+          :disabled="toolActionBusy"
+          @click="confirmToolAction = null"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="px-3.5 py-1.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
+          :disabled="toolActionBusy"
+          @click="submitToolAction"
+        >
+          <Loader2 v-if="toolActionBusy" class="w-3.5 h-3.5 animate-spin" />
+          <span>Confirm</span>
+        </button>
+      </div>
+    </div>
+  </div>
 </template>

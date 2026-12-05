@@ -27,6 +27,12 @@ export const useConnectionStore = defineStore('connections', () => {
   const activeSessionId = ref<string | null>(null);
   const activeDatabase = ref<string | null>(null);
   const activeSchema = ref<string | null>(null);
+  const selectedObject = ref<{
+    kind: 'database' | 'table';
+    database: string;
+    schema?: string | null;
+    table?: string;
+  } | null>(null);
   const connectingProfileId = ref<string | null>(null);
   const initializing = ref<boolean>(true);
   const explorerCache = ref<Record<string, SessionExplorerCache>>({});
@@ -77,6 +83,9 @@ export const useConnectionStore = defineStore('connections', () => {
           ? 'dbo'
           : 'public'
         : found.server.activeDatabase ?? null;
+      selectedObject.value = activeDatabase.value
+        ? { kind: 'database', database: activeDatabase.value }
+        : null;
     }
   }
 
@@ -239,6 +248,7 @@ export const useConnectionStore = defineStore('connections', () => {
     activeSession,
     activeDatabase,
     activeSchema,
+    selectedObject,
     connectingProfileId,
     initializing,
     explorerCache,

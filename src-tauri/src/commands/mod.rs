@@ -1460,6 +1460,83 @@ async fn drop_object_internal(
         ));
     }
     let eng = session.profile.engine;
+    if kind.eq_ignore_ascii_case("empty_database") {
+        let db_name = database.unwrap_or(name).trim();
+        let objects = session
+            .driver_session
+            .list_objects(Some(db_name), schema)
+            .await?;
+        let mut stmts: Vec<String> = Vec::new();
+        if matches!(eng, DatabaseEngine::Mysql | DatabaseEngine::Mariadb) {
+            stmts.push("SET FOREIGN_KEY_CHECKS = 0;".to_string());
+        } else if eng == DatabaseEngine::Sqlite {
+            stmts.push("PRAGMA foreign_keys = OFF;".to_string());
+        }
+        let cascade = if matches!(eng, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb) {
+            " CASCADE"
+        } else {
+            ""
+        };
+        for v in &objects.views {
+            let fq = crate::query::qualified_table_name(
+                &TableRef {
+                    database: Some(db_name.to_string()),
+                    schema: v.schema.clone().or_else(|| schema.map(|s| s.to_string())),
+                    table: v.name.clone(),
+                },
+                eng,
+            );
+            stmts.push(format!("DROP VIEW IF EXISTS {}{};", fq, cascade));
+        }
+        for t in &objects.tables {
+            let fq = crate::query::qualified_table_name(
+                &TableRef {
+                    database: Some(db_name.to_string()),
+                    schema: t.schema.clone().or_else(|| schema.map(|s| s.to_string())),
+                    table: t.name.clone(),
+                },
+                eng,
+            );
+            stmts.push(format!("DROP TABLE IF EXISTS {}{};", fq, cascade));
+        }
+        if matches!(eng, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb) {
+            for seq in &objects.sequences {
+                let fq = crate::query::qualified_table_name(
+                    &TableRef {
+                        database: Some(db_name.to_string()),
+                        schema: seq.schema.clone().or_else(|| schema.map(|s| s.to_string())),
+                        table: seq.name.clone(),
+                    },
+                    eng,
+                );
+                stmts.push(format!("DROP SEQUENCE IF EXISTS {} CASCADE;", fq));
+            }
+        }
+        if matches!(eng, DatabaseEngine::Mysql | DatabaseEngine::Mariadb) {
+            stmts.push("SET FOREIGN_KEY_CHECKS = 1;".to_string());
+        } else if eng == DatabaseEngine::Sqlite {
+            stmts.push("PRAGMA foreign_keys = ON;".to_string());
+        }
+        for stmt in stmts {
+            state
+                .exec_sql_internal(
+                    session_id.to_string(),
+                    None,
+                    stmt,
+                    QueryOptions {
+                        database: Some(db_name.to_string()),
+                        limit: None,
+                        timeout_secs: Some(30),
+                        confirmed_destructive: true,
+                        explain: false,
+                        explain_analyze: false,
+                    },
+                )
+                .await?;
+        }
+        return Ok(());
+    }
+
     let tref = TableRef {
         database: database.map(|s| s.to_string()),
         schema: schema.map(|s| s.to_string()),
@@ -1468,6 +1545,13 @@ async fn drop_object_internal(
     let fq = crate::query::qualified_table_name(&tref, eng);
     let sql = match kind.to_lowercase().as_str() {
         "database" => format!("DROP DATABASE {};", quote_ident(name.trim(), eng)),
+        "truncate_table" => {
+            if eng == DatabaseEngine::Sqlite {
+                format!("DELETE FROM {};", fq)
+            } else {
+                format!("TRUNCATE TABLE {};", fq)
+            }
+        }
         "view" => format!("DROP VIEW IF EXISTS {};", fq),
         "trigger" => format!("DROP TRIGGER IF EXISTS {};", fq),
         _ => format!("DROP TABLE IF EXISTS {};", fq),
