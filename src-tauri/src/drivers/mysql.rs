@@ -25,6 +25,30 @@ use crate::query::{
 };
 use crate::security::validate_safe_file_path;
 
+fn mysql_text_opt(row: &MySqlRow, col: &str) -> Option<String> {
+    if let Ok(opt) = row.try_get::<Option<String>, _>(col) {
+        return opt;
+    }
+    if let Ok(opt) = row.try_get::<Option<Vec<u8>>, _>(col) {
+        return opt.map(|b| String::from_utf8_lossy(&b).into_owned());
+    }
+    None
+}
+
+fn mysql_text(row: &MySqlRow, col: &str) -> String {
+    mysql_text_opt(row, col).unwrap_or_default()
+}
+
+fn mysql_text_at(row: &MySqlRow, idx: usize) -> Option<String> {
+    if let Ok(opt) = row.try_get::<Option<String>, _>(idx) {
+        return opt;
+    }
+    if let Ok(opt) = row.try_get::<Option<Vec<u8>>, _>(idx) {
+        return opt.map(|b| String::from_utf8_lossy(&b).into_owned());
+    }
+    None
+}
+
 pub struct MysqlDriver {
     is_mariadb: bool,
 }
@@ -146,9 +170,9 @@ impl DatabaseDriver for MysqlDriver {
             .await
             .map_err(|e| AppError::from_sqlx(e, label))?;
 
-        let ver: String = row.try_get("ver").unwrap_or_else(|_| label.to_string());
-        let usr: Option<String> = row.try_get("usr").ok();
-        let db: Option<String> = row.try_get("db").ok().flatten();
+        let ver = mysql_text_opt(&row, "ver").unwrap_or_else(|| label.to_string());
+        let usr = mysql_text_opt(&row, "usr");
+        let db = mysql_text_opt(&row, "db");
         pool.close().await;
 
         Ok(ServerInfo {
@@ -176,9 +200,9 @@ impl DatabaseDriver for MysqlDriver {
             .await
             .map_err(|e| AppError::from_sqlx(e, label))?;
 
-        let ver: String = row.try_get("ver").unwrap_or_else(|_| label.to_string());
-        let usr: Option<String> = row.try_get("usr").ok();
-        let db: Option<String> = row.try_get("db").ok().flatten();
+        let ver = mysql_text_opt(&row, "ver").unwrap_or_else(|| label.to_string());
+        let usr = mysql_text_opt(&row, "usr");
+        let db = mysql_text_opt(&row, "db");
 
         let info = ServerInfo {
             engine: self.engine(),
@@ -451,8 +475,8 @@ impl DriverSession for MysqlSession {
         Ok(rows
             .into_iter()
             .map(|r| DatabaseItem {
-                name: r.get("db_name"),
-                charset: r.try_get("charset_name").ok(),
+                name: mysql_text(&r, "db_name"),
+                charset: mysql_text_opt(&r, "charset_name"),
                 size_bytes: r.try_get("size_bytes").ok(),
             })
             .collect())
@@ -493,11 +517,11 @@ impl DriverSession for MysqlSession {
         .map_err(|e| AppError::from_sqlx(e, self.label()))?;
 
         for r in tbl_rows {
-            let name: String = r.get("tname");
-            let ttype: String = r.try_get("ttype").unwrap_or_default();
+            let name = mysql_text(&r, "tname");
+            let ttype = mysql_text(&r, "ttype");
             let row_estimate: Option<i64> = r.try_get("row_est").ok();
             let size_bytes: Option<i64> = r.try_get("total_bytes").ok();
-            let comment: Option<String> = r.try_get("tcomment").ok();
+            let comment = mysql_text_opt(&r, "tcomment");
 
             if ttype.contains("VIEW") {
                 objs.views.push(ObjectItem {
@@ -530,8 +554,8 @@ impl DriverSession for MysqlSession {
         .await
         {
             for r in routine_rows {
-                let name: String = r.get("rname");
-                let rtype: String = r.try_get("rtype").unwrap_or_default();
+                let name = mysql_text(&r, "rname");
+                let rtype = mysql_text(&r, "rtype");
                 if rtype.eq_ignore_ascii_case("FUNCTION") {
                     objs.functions.push(ObjectItem {
                         name,
@@ -565,7 +589,7 @@ impl DriverSession for MysqlSession {
         {
             for r in trig_rows {
                 objs.triggers.push(ObjectItem {
-                    name: r.get("tgname"),
+                    name: mysql_text(&r, "tgname"),
                     kind: "trigger".into(),
                     schema: Some(db.clone()),
                     database: Some(db.clone()),
@@ -616,10 +640,10 @@ impl DriverSession for MysqlSession {
         let mut has_uni = false;
 
         for r in rows {
-            let name: String = r.get("cname");
-            let ckey: String = r.try_get("ckey").unwrap_or_default();
-            let extra: String = r.try_get("cextra").unwrap_or_default();
-            let is_null_str: String = r.try_get("is_null").unwrap_or_else(|_| "YES".into());
+            let name = mysql_text(&r, "cname");
+            let ckey = mysql_text(&r, "ckey");
+            let extra = mysql_text(&r, "cextra");
+            let is_null_str = mysql_text_opt(&r, "is_null").unwrap_or_else(|| "YES".into());
             let is_pk = ckey == "PRI";
             if is_pk {
                 pks.push(name.clone());
@@ -630,19 +654,19 @@ impl DriverSession for MysqlSession {
 
             columns.push(ColumnInfo {
                 name,
-                data_type: r.try_get("dtype").unwrap_or_default(),
-                column_type: r.try_get("ctype").unwrap_or_default(),
+                data_type: mysql_text(&r, "dtype"),
+                column_type: mysql_text(&r, "ctype"),
                 ordinal_position: r.try_get::<i64, _>("pos").unwrap_or(1) as i32,
                 is_nullable: is_null_str.eq_ignore_ascii_case("YES"),
-                default_value: r.try_get("cdefault").ok().flatten(),
+                default_value: mysql_text_opt(&r, "cdefault"),
                 is_primary_key: is_pk,
                 is_auto_increment: extra.to_lowercase().contains("auto_increment"),
                 is_generated: extra.to_lowercase().contains("generated"),
                 character_max_length: r.try_get("char_len").ok().flatten(),
                 numeric_precision: r.try_get("num_prec").ok().flatten(),
                 numeric_scale: r.try_get("num_scale").ok().flatten(),
-                collation: r.try_get("coll_name").ok().flatten(),
-                comment: r.try_get("ccomment").ok().filter(|s: &String| !s.is_empty()),
+                collation: mysql_text_opt(&r, "coll_name"),
+                comment: mysql_text_opt(&r, "ccomment").filter(|s| !s.is_empty()),
             });
         }
 
@@ -685,10 +709,10 @@ impl DriverSession for MysqlSession {
         let mut map: std::collections::BTreeMap<String, IndexInfo> =
             std::collections::BTreeMap::new();
         for r in rows {
-            let name: String = r.get("idx_name");
-            let col: String = r.get("col_name");
+            let name = mysql_text(&r, "idx_name");
+            let col = mysql_text(&r, "col_name");
             let non_unique: i64 = r.try_get("non_unique").unwrap_or(1);
-            let idx_type: Option<String> = r.try_get("idx_type").ok();
+            let idx_type = mysql_text_opt(&r, "idx_type");
             let entry = map.entry(name.clone()).or_insert_with(|| IndexInfo {
                 is_primary: name == "PRIMARY",
                 is_unique: non_unique == 0,
@@ -729,9 +753,9 @@ impl DriverSession for MysqlSession {
         let mut map: std::collections::BTreeMap<String, ConstraintInfo> =
             std::collections::BTreeMap::new();
         for r in rows {
-            let cname: String = r.get("cname");
-            let ctype: String = r.get("ctype");
-            let col: Option<String> = r.try_get("col_name").ok().flatten();
+            let cname = mysql_text(&r, "cname");
+            let ctype = mysql_text(&r, "ctype");
+            let col = mysql_text_opt(&r, "col_name");
             let entry = map.entry(cname.clone()).or_insert_with(|| ConstraintInfo {
                 name: cname,
                 constraint_type: ctype,
@@ -777,13 +801,13 @@ impl DriverSession for MysqlSession {
         let mut map: std::collections::BTreeMap<String, ForeignKeyRelation> =
             std::collections::BTreeMap::new();
         for r in rows {
-            let cname: String = r.get("cname");
-            let src_col: String = r.get("src_col");
-            let tgt_schema: Option<String> = r.try_get("tgt_schema").ok();
-            let tgt_table: String = r.get("tgt_table");
-            let tgt_col: String = r.get("tgt_col");
-            let upd: Option<String> = r.try_get("upd_rule").ok();
-            let del: Option<String> = r.try_get("del_rule").ok();
+            let cname = mysql_text(&r, "cname");
+            let src_col = mysql_text(&r, "src_col");
+            let tgt_schema = mysql_text_opt(&r, "tgt_schema");
+            let tgt_table = mysql_text(&r, "tgt_table");
+            let tgt_col = mysql_text(&r, "tgt_col");
+            let upd = mysql_text_opt(&r, "upd_rule");
+            let del = mysql_text_opt(&r, "del_rule");
 
             let entry = map
                 .entry(cname.clone())
@@ -1024,7 +1048,7 @@ impl DriverSession for MysqlSession {
                     .fetch_one(&self.pool)
                     .await
                     .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-                if let Ok(ddl) = row.try_get::<String, _>(1) {
+                if let Some(ddl) = mysql_text_at(&row, 1) {
                     script.push_str(&ddl);
                     script.push_str(";\n\n");
                 }

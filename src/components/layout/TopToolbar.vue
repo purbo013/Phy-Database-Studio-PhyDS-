@@ -7,7 +7,6 @@ import {
   ArrowLeftRight,
   Check,
   ChevronDown,
-  Database,
   Download,
   Eraser,
   FolderOpen,
@@ -232,8 +231,12 @@ async function handleRollbackTx() {
     <!-- Left Brand + Active Connection/Database Selectors -->
     <div class="flex items-center gap-2.5 min-w-0">
       <div class="flex items-center gap-2 pr-2 border-r border-slate-200 dark:border-slate-800">
-        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-cyan-500 flex items-center justify-center text-white shadow-xs">
-          <Database class="w-4 h-4" />
+        <div
+          class="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 via-sky-500 to-cyan-400 flex flex-col items-center justify-center text-white shadow-xs ring-1 ring-white/20 leading-none select-none"
+          title="Phy Database Studio (PhyDS)"
+        >
+          <span class="text-[8.5px] font-black tracking-wider">PHY</span>
+          <span class="text-[8px] font-bold tracking-widest text-cyan-100 mt-[1px]">DS</span>
         </div>
         <div class="leading-tight">
           <div class="text-xs font-bold tracking-tight">PhyDS</div>
