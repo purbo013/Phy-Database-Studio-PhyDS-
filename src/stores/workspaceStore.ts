@@ -394,9 +394,50 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function togglePinTab(id: string) {
-    const t = tabs.value.find((item) => item.id === id);
-    if (t) {
-      t.pinned = !t.pinned;
+    const idx = tabs.value.findIndex((item) => item.id === id);
+    if (idx === -1) return;
+    const t = tabs.value[idx];
+    t.pinned = !t.pinned;
+    // Keep pinned tabs grouped on the left
+    const pinned = tabs.value.filter((x) => x.pinned);
+    const unpinned = tabs.value.filter((x) => !x.pinned);
+    tabs.value = [...pinned, ...unpinned];
+  }
+
+  function closeOtherTabs(keepId: string) {
+    const toClose = tabs.value.filter((t) => t.id !== keepId && !t.pinned);
+    for (const t of toClose) closedTabsStack.value.push(t);
+    tabs.value = tabs.value.filter((t) => t.id === keepId || t.pinned);
+    if (!tabs.value.some((t) => t.id === activeTabId.value)) {
+      activeTabId.value = tabs.value[0]?.id ?? '';
+    }
+  }
+
+  function closeTabsToRight(fromId: string) {
+    const idx = tabs.value.findIndex((t) => t.id === fromId);
+    if (idx === -1) return;
+    const kept: WorkspaceTab[] = [];
+    tabs.value.forEach((t, i) => {
+      if (i > idx && !t.pinned) {
+        closedTabsStack.value.push(t);
+      } else {
+        kept.push(t);
+      }
+    });
+    tabs.value = kept;
+    if (!tabs.value.some((t) => t.id === activeTabId.value)) {
+      activeTabId.value = tabs.value[Math.min(idx, tabs.value.length - 1)]?.id ?? '';
+    }
+  }
+
+  function closeAllUnpinnedTabs() {
+    const toClose = tabs.value.filter((t) => !t.pinned);
+    for (const t of toClose) closedTabsStack.value.push(t);
+    tabs.value = tabs.value.filter((t) => t.pinned);
+    if (tabs.value.length === 0) {
+      newSqlTab({ title: 'Query 1', sql: '' });
+    } else if (!tabs.value.some((t) => t.id === activeTabId.value)) {
+      activeTabId.value = tabs.value[0].id;
     }
   }
 
@@ -421,6 +462,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     exportWorkspaceState,
     restoreWorkspaceState,
     closeTab,
+    closeOtherTabs,
+    closeTabsToRight,
+    closeAllUnpinnedTabs,
     restoreLastClosedTab,
     togglePinTab,
   };

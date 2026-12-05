@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   ChevronDown,
   ChevronRight,
@@ -7,6 +7,7 @@ import {
   Copy,
   Database,
   Edit3,
+  Eraser,
   Eye,
   FileCode2,
   Folder,
@@ -18,6 +19,7 @@ import {
   Plug,
   PlugZap,
   Plus,
+  RefreshCw,
   Search,
   Star,
   Table2,
@@ -79,6 +81,44 @@ const confirmDropObject = ref<{
   schema?: string | null;
 } | null>(null);
 const droppingObject = ref(false);
+
+type ExplorerContextTarget =
+  | { kind: 'connection'; profile: ConnectionProfile }
+  | { kind: 'database'; session: ActiveSessionInfo; dbName: string }
+  | { kind: 'object'; session: ActiveSessionInfo; obj: ObjectItem };
+
+type ExplorerContextMenu = ExplorerContextTarget & { x: number; y: number };
+
+const ctxMenu = ref<ExplorerContextMenu | null>(null);
+
+function openContextMenu(e: MouseEvent, menu: ExplorerContextTarget) {
+  const x = Math.min(e.clientX, window.innerWidth - 220);
+  const y = Math.min(e.clientY, window.innerHeight - 300);
+  ctxMenu.value = { ...menu, x: Math.max(8, x), y: Math.max(8, y) };
+}
+
+function closeContextMenu() {
+  ctxMenu.value = null;
+}
+
+function handleCtxKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') ctxMenu.value = null;
+}
+
+onMounted(() => {
+  document.addEventListener('click', closeContextMenu);
+  document.addEventListener('keydown', handleCtxKeydown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeContextMenu);
+  document.removeEventListener('keydown', handleCtxKeydown);
+});
+
+function copyText(text: string, label: string) {
+  navigator.clipboard.writeText(text);
+  toasts.push({ kind: 'info', title: `Copied ${label}` });
+}
 
 const searchTerm = computed(() => filterQuery.value.trim().toLowerCase());
 
@@ -409,11 +449,20 @@ async function submitDropObject() {
         connStore.activeDatabase = null;
       }
       await connStore.loadDatabases(session.sessionId, true);
-    } else {
+    } else if (kind === 'empty_database') {
+      await connStore.loadDatabases(session.sessionId, true);
+      await connStore.loadObjects(session.sessionId, name, schema ?? name, true);
+    } else if (kind !== 'truncate_table') {
       await connStore.loadObjects(session.sessionId, database, schema ?? database, true);
     }
     confirmDropObject.value = null;
-    toasts.push({ kind: 'warning', title: `Dropped ${kind} '${name}'` });
+    const verb =
+      kind === 'empty_database'
+        ? `Emptied database '${name}'`
+        : kind === 'truncate_table'
+          ? `Truncated table '${name}'`
+          : `Dropped ${kind} '${name}'`;
+    toasts.push({ kind: 'warning', title: verb });
   } catch (e) {
     toasts.push({ kind: 'error', title: normalizeAppError(e).message });
   } finally {
@@ -566,6 +615,7 @@ async function confirmDeleteNow() {
               : 'border-transparent hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
           "
           @click="toggleProfileConnection(prof)"
+          @contextmenu.prevent.stop="openContextMenu($event, { kind: 'connection', profile: prof })"
         >
           <div class="flex items-center gap-1.5 min-w-0">
             <Loader2
@@ -708,6 +758,7 @@ async function confirmDeleteNow() {
               class="group/db flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800/70 cursor-pointer"
               :class="connStore.activeDatabase === db.name && connStore.activeSessionId === sessionForProfile(prof.id)!.sessionId ? 'font-semibold text-blue-600 dark:text-blue-400' : ''"
               @click="toggleDatabase(sessionForProfile(prof.id)!, db.name)"
+              @contextmenu.prevent.stop="openContextMenu($event, { kind: 'database', session: sessionForProfile(prof.id)!, dbName: db.name })"
             >
               <div class="flex items-center gap-1.5 min-w-0">
                 <Loader2
@@ -843,6 +894,7 @@ async function confirmDeleteNow() {
                             :key="obj.name"
                             class="group/obj flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
                             @click="cat.key === 'tables' || cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : generateTableDdl(sessionForProfile(prof.id)!, obj)"
+                            @contextmenu.prevent.stop="openContextMenu($event, { kind: 'object', session: sessionForProfile(prof.id)!, obj })"
                           >
                             <div class="flex items-center gap-1.5 min-w-0">
                               <Table2 v-if="cat.key === 'tables'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
@@ -940,6 +992,7 @@ async function confirmDeleteNow() {
                         :key="obj.name"
                         class="group/obj flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
                         @click="cat.key === 'tables' || cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : copyQualifiedName(sessionForProfile(prof.id)!, obj)"
+                        @contextmenu.prevent.stop="openContextMenu($event, { kind: 'object', session: sessionForProfile(prof.id)!, obj })"
                       >
                         <div class="flex items-center gap-1.5 min-w-0">
                           <Table2 v-if="cat.key === 'tables'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
@@ -1073,12 +1126,28 @@ async function confirmDeleteNow() {
     >
       <div class="w-full max-w-md rounded-xl border border-rose-500/40 bg-white dark:bg-surface-900 p-5 space-y-3 shadow-xl text-xs">
         <h3 class="text-sm font-semibold text-rose-500">
-          Drop {{ confirmDropObject.kind.toUpperCase() }} '{{ confirmDropObject.name }}'?
+          <template v-if="confirmDropObject.kind === 'empty_database'">
+            Empty Database '{{ confirmDropObject.name }}'?
+          </template>
+          <template v-else-if="confirmDropObject.kind === 'truncate_table'">
+            Truncate Table '{{ confirmDropObject.name }}'?
+          </template>
+          <template v-else>
+            Drop {{ confirmDropObject.kind.toUpperCase() }} '{{ confirmDropObject.name }}'?
+          </template>
         </h3>
         <p class="text-slate-500">
-          This operation permanently removes <strong>{{ confirmDropObject.name }}</strong> and its data<template v-if="confirmDropObject.kind !== 'database'">
-            from <code>{{ confirmDropObject.database ?? 'database' }}</code>
-          </template>.
+          <template v-if="confirmDropObject.kind === 'empty_database'">
+            This operation permanently drops all tables and views inside database <strong>{{ confirmDropObject.name }}</strong>, leaving an empty database.
+          </template>
+          <template v-else-if="confirmDropObject.kind === 'truncate_table'">
+            This operation permanently removes all rows from table <strong>{{ confirmDropObject.name }}</strong>.
+          </template>
+          <template v-else>
+            This operation permanently removes <strong>{{ confirmDropObject.name }}</strong> and its data<template v-if="confirmDropObject.kind !== 'database'">
+              from <code>{{ confirmDropObject.database ?? 'database' }}</code>
+            </template>.
+          </template>
         </p>
         <div class="flex justify-end gap-2 pt-1">
           <button type="button" class="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700" @click="confirmDropObject = null">
@@ -1095,6 +1164,264 @@ async function confirmDeleteNow() {
           </button>
         </div>
       </div>
+    </div>
+    <!-- Right-Click Context Menu -->
+    <div
+      v-if="ctxMenu"
+      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
+      class="fixed z-50 w-52 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl py-1 text-xs"
+      @click.stop="closeContextMenu"
+    >
+      <!-- Connection Context Menu -->
+      <template v-if="ctxMenu.kind === 'connection'">
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="toggleProfileConnection(ctxMenu.profile)"
+        >
+          <PlugZap class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+          <span>{{ sessionForProfile(ctxMenu.profile.id) ? 'Expand / Collapse' : 'Connect' }}</span>
+        </button>
+        <template v-if="sessionForProfile(ctxMenu.profile.id)">
+          <button
+            type="button"
+            class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+            @click="
+              workspaceStore.newSqlTab({
+                sessionId: sessionForProfile(ctxMenu.profile.id)!.sessionId,
+                database: connStore.activeDatabase,
+                schema: connStore.activeSchema,
+              })
+            "
+          >
+            <Code2 class="w-3.5 h-3.5 text-blue-500 shrink-0" />
+            <span>New SQL Query</span>
+          </button>
+          <button
+            type="button"
+            class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+            @click="refreshSessionExplorer(sessionForProfile(ctxMenu.profile.id)!)"
+          >
+            <RefreshCw class="w-3.5 h-3.5 text-sky-500 shrink-0" />
+            <span>Refresh Metadata</span>
+          </button>
+          <button
+            type="button"
+            class="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+            @click="handleDisconnect(sessionForProfile(ctxMenu.profile.id)!.sessionId)"
+          >
+            <Unplug class="w-3.5 h-3.5 shrink-0" />
+            <span>Disconnect</span>
+          </button>
+        </template>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="emit('edit-connection', ctxMenu.profile)"
+        >
+          <Edit3 class="w-3.5 h-3.5 shrink-0" />
+          <span>Edit Connection</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="handleDuplicate(ctxMenu.profile)"
+        >
+          <Copy class="w-3.5 h-3.5 shrink-0" />
+          <span>Duplicate Profile</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+          @click="confirmDeleteProfile = ctxMenu.profile"
+        >
+          <Trash2 class="w-3.5 h-3.5 shrink-0" />
+          <span>Delete Connection</span>
+        </button>
+      </template>
+
+      <!-- Database Context Menu -->
+      <template v-else-if="ctxMenu.kind === 'database'">
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="
+            connStore.selectSession(ctxMenu.session.sessionId);
+            connStore.activeDatabase = ctxMenu.dbName;
+            workspaceStore.newSqlTab({ sessionId: ctxMenu.session.sessionId, database: ctxMenu.dbName });
+          "
+        >
+          <Code2 class="w-3.5 h-3.5 text-blue-500 shrink-0" />
+          <span>New SQL Query</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="workspaceStore.openTableDesignerTab(ctxMenu.session.sessionId, { database: ctxMenu.dbName })"
+        >
+          <Plus class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+          <span>New Table</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="workspaceStore.openErdTab(ctxMenu.session.sessionId, ctxMenu.dbName)"
+        >
+          <Network class="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+          <span>Open ERD Diagram</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="refreshSessionExplorer(ctxMenu.session)"
+        >
+          <RefreshCw class="w-3.5 h-3.5 text-sky-500 shrink-0" />
+          <span>Refresh</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="copyText(ctxMenu.dbName, 'database name')"
+        >
+          <Copy class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy Name</span>
+        </button>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center gap-2"
+          @click="
+            confirmDropObject = {
+              session: ctxMenu.session,
+              kind: 'empty_database',
+              name: ctxMenu.dbName,
+              database: ctxMenu.dbName,
+              schema: null,
+            }
+          "
+        >
+          <Eraser class="w-3.5 h-3.5 shrink-0" />
+          <span>Empty Database</span>
+        </button>
+        <button
+          v-if="ctxMenu.session.capabilities.supportsDatabases"
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+          @click="
+            confirmDropObject = {
+              session: ctxMenu.session,
+              kind: 'database',
+              name: ctxMenu.dbName,
+              database: null,
+              schema: null,
+            }
+          "
+        >
+          <Trash2 class="w-3.5 h-3.5 shrink-0" />
+          <span>Drop Database</span>
+        </button>
+      </template>
+
+      <!-- Table / View / Object Context Menu -->
+      <template v-else>
+        <button
+          v-if="ctxMenu.obj.kind === 'table' || ctxMenu.obj.kind === 'view'"
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="openTableData(ctxMenu.session, ctxMenu.obj)"
+        >
+          <Play class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+          <span>Browse Data</span>
+        </button>
+        <button
+          v-if="ctxMenu.obj.kind === 'table' || ctxMenu.obj.kind === 'view'"
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="openTableStructure(ctxMenu.session, ctxMenu.obj)"
+        >
+          <Layers class="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          <span>Inspect Structure</span>
+        </button>
+        <button
+          v-if="ctxMenu.obj.kind === 'table'"
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="
+            workspaceStore.openTableDesignerTab(ctxMenu.session.sessionId, {
+              tableRef: {
+                database: ctxMenu.obj.database,
+                schema: ctxMenu.obj.schema,
+                table: ctxMenu.obj.name,
+              },
+            })
+          "
+        >
+          <Wrench class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+          <span>Alter / Design Table</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="generateTableDdl(ctxMenu.session, ctxMenu.obj)"
+        >
+          <FileCode2 class="w-3.5 h-3.5 text-sky-500 shrink-0" />
+          <span>Generate CREATE SQL</span>
+        </button>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="copyText(ctxMenu.obj.name, 'object name')"
+        >
+          <Copy class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy Name</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="copyQualifiedName(ctxMenu.session, ctxMenu.obj)"
+        >
+          <Copy class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy Qualified Name</span>
+        </button>
+        <template v-if="ctxMenu.obj.kind === 'table' || ctxMenu.obj.kind === 'view'">
+          <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+          <button
+            v-if="ctxMenu.obj.kind === 'table'"
+            type="button"
+            class="w-full px-3 py-1.5 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center gap-2"
+            @click="
+              confirmDropObject = {
+                session: ctxMenu.session,
+                kind: 'truncate_table',
+                name: ctxMenu.obj.name,
+                database: ctxMenu.obj.database,
+                schema: ctxMenu.obj.schema,
+              }
+            "
+          >
+            <Eraser class="w-3.5 h-3.5 shrink-0" />
+            <span>Truncate Table</span>
+          </button>
+          <button
+            type="button"
+            class="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+            @click="
+              confirmDropObject = {
+                session: ctxMenu.session,
+                kind: ctxMenu.obj.kind,
+                name: ctxMenu.obj.name,
+                database: ctxMenu.obj.database,
+                schema: ctxMenu.obj.schema,
+              }
+            "
+          >
+            <Trash2 class="w-3.5 h-3.5 shrink-0" />
+            <span>Drop {{ ctxMenu.obj.kind === 'view' ? 'View' : 'Table' }}</span>
+          </button>
+        </template>
+      </template>
     </div>
   </aside>
 </template>

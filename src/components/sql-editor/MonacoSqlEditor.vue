@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
 import { openTextFileDialog, saveTextContentDialog } from '@/services/platform';
@@ -18,8 +18,11 @@ import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
 import { backendApi, normalizeAppError } from '@/services/api';
 import {
   engineToMonacoLanguage,
+  extractSqlParameters,
   formatSql,
   SQL_KEYWORDS,
+  substituteSqlParameters,
+  type SqlParamValue,
 } from '@/services/sqlTools';
 import { useActivityStore } from '@/stores/activityStore';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -54,6 +57,21 @@ const pendingRisk = ref<{
   sql: string;
   explain: boolean;
 } | null>(null);
+
+const pendingParams = ref<{
+  sql: string;
+  explain: boolean;
+  names: string[];
+} | null>(null);
+const paramValues = reactive<Record<string, SqlParamValue>>({});
+
+async function runWithBoundParameters() {
+  if (!pendingParams.value) return;
+  const { sql, explain } = pendingParams.value;
+  const bound = substituteSqlParameters(sql, paramValues);
+  pendingParams.value = null;
+  await prepareAndExecute(bound, explain, false, true);
+}
 
 const effectiveSession = computed(() => {
   if (props.tab.sessionId) {
@@ -234,7 +252,12 @@ async function runAllScript() {
   await prepareAndExecute(sql, false);
 }
 
-async function prepareAndExecute(sql: string, explain: boolean, confirmed = false) {
+async function prepareAndExecute(
+  sql: string,
+  explain: boolean,
+  confirmed = false,
+  paramsBound = false,
+) {
   if (!sql) {
     toasts.push({ kind: 'warning', title: 'SQL editor is empty' });
     return;
@@ -247,6 +270,19 @@ async function prepareAndExecute(sql: string, explain: boolean, confirmed = fals
       suggestion: 'Connect to a database profile in the left sidebar first.',
     });
     return;
+  }
+
+  if (!paramsBound) {
+    const paramNames = extractSqlParameters(sql);
+    if (paramNames.length > 0) {
+      for (const name of paramNames) {
+        if (!paramValues[name]) {
+          paramValues[name] = { value: '', isNull: false, raw: false };
+        }
+      }
+      pendingParams.value = { sql, explain, names: paramNames };
+      return;
+    }
   }
 
   try {
@@ -435,6 +471,77 @@ async function handleSaveSqlFile() {
 
     <!-- Monaco Surface -->
     <div ref="editorContainer" class="flex-1 min-h-0 w-full" />
+
+    <!-- Parameterized Query Input Modal -->
+    <div
+      v-if="pendingParams"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+    >
+      <form
+        class="w-full max-w-md rounded-xl border border-blue-500/40 bg-white dark:bg-surface-900 p-5 space-y-4 shadow-2xl text-xs"
+        @submit.prevent="runWithBoundParameters"
+      >
+        <div>
+          <h3 class="text-sm font-bold text-blue-600 dark:text-blue-400">Query Parameters</h3>
+          <p class="text-[11px] text-slate-400 mt-0.5">
+            Enter values for <code>:param</code> placeholders. Numbers stay unquoted; strings are escaped automatically unless Raw is checked.
+          </p>
+        </div>
+
+        <div class="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+          <div
+            v-for="name in pendingParams.names"
+            :key="name"
+            class="space-y-1"
+          >
+            <div class="flex items-center justify-between">
+              <label class="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                :{{ name }}
+              </label>
+              <div class="flex items-center gap-3 text-[11px] text-slate-400">
+                <label class="inline-flex items-center gap-1 cursor-pointer">
+                  <input v-model="paramValues[name].isNull" type="checkbox" class="rounded" />
+                  NULL
+                </label>
+                <label class="inline-flex items-center gap-1 cursor-pointer" title="Insert value as raw SQL without quoting">
+                  <input
+                    v-model="paramValues[name].raw"
+                    :disabled="paramValues[name].isNull"
+                    type="checkbox"
+                    class="rounded"
+                  />
+                  Raw
+                </label>
+              </div>
+            </div>
+            <input
+              v-model="paramValues[name].value"
+              :disabled="paramValues[name].isNull"
+              type="text"
+              :placeholder="paramValues[name].isNull ? 'NULL' : `Value for :${name}`"
+              class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2.5 py-1.5 font-mono focus:outline-none focus:border-blue-500 disabled:opacity-50"
+            />
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+            @click="pendingParams = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold inline-flex items-center gap-1.5"
+          >
+            <Play class="w-3.5 h-3.5" />
+            Run Query
+          </button>
+        </div>
+      </form>
+    </div>
 
     <!-- Destructive SQL Protection Modal -->
     <div

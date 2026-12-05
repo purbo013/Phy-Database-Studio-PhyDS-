@@ -144,3 +144,119 @@ export function formatBytes(bytes?: number | null): string {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
+
+export interface SqlParamValue {
+  value: string;
+  isNull: boolean;
+  raw: boolean;
+}
+
+function scanSqlForParams(
+  sql: string,
+  onParam: (name: string, start: number, end: number) => void,
+) {
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    // Line comment --
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < n && sql[i] !== '\n') i++;
+      continue;
+    }
+    // Block comment /* ... */
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    // Single / double / backtick quoted literals & identifiers
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < n) {
+        if (sql[i] === '\\' && quote !== '`') {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    // Skip Postgres type cast ::type or := assignment
+    if (ch === ':' && (next === ':' || next === '=')) {
+      i += 2;
+      continue;
+    }
+    // Named parameter :param_name (preceded by non-identifier/non-colon char)
+    if (ch === ':' && next && /[A-Za-z_]/.test(next)) {
+      const prev = i > 0 ? sql[i - 1] : '';
+      if (!/[A-Za-z0-9_:]/.test(prev)) {
+        const start = i;
+        let end = i + 2;
+        while (end < n && /[A-Za-z0-9_]/.test(sql[end])) end++;
+        onParam(sql.slice(start + 1, end), start, end);
+        i = end;
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
+/** Extracts unique `:param_name` placeholders outside strings, comments, and `::` casts. */
+export function extractSqlParameters(sql: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  scanSqlForParams(sql, (name) => {
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  });
+  return out;
+}
+
+/** Substitutes `:param_name` placeholders outside strings, comments, and `::` casts. */
+export function substituteSqlParameters(
+  sql: string,
+  values: Record<string, SqlParamValue>,
+): string {
+  const ranges: { start: number; end: number; replacement: string }[] = [];
+  scanSqlForParams(sql, (name, start, end) => {
+    const entry = values[name];
+    if (!entry) return;
+    let replacement: string;
+    if (entry.isNull) {
+      replacement = 'NULL';
+    } else if (entry.raw) {
+      replacement = entry.value;
+    } else if (/^-?\d+(\.\d+)?$/.test(entry.value.trim())) {
+      replacement = entry.value.trim();
+    } else {
+      replacement = `'${entry.value.replaceAll("'", "''")}'`;
+    }
+    ranges.push({ start, end, replacement });
+  });
+  if (ranges.length === 0) return sql;
+  let out = '';
+  let cursor = 0;
+  for (const r of ranges) {
+    out += sql.slice(cursor, r.start) + r.replacement;
+    cursor = r.end;
+  }
+  out += sql.slice(cursor);
+  return out;
+}

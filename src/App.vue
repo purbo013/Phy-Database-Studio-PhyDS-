@@ -33,6 +33,7 @@ import ExportWizardView from '@/components/import-export/ExportWizardView.vue';
 import ImportWizardView from '@/components/import-export/ImportWizardView.vue';
 import SettingsModal from '@/components/layout/SettingsModal.vue';
 import WorkspaceManagerModal from '@/components/layout/WorkspaceManagerModal.vue';
+import CommandPaletteModal from '@/components/layout/CommandPaletteModal.vue';
 import StatusBar from '@/components/layout/StatusBar.vue';
 import TopToolbar from '@/components/layout/TopToolbar.vue';
 import MonitoringView from '@/components/monitoring/MonitoringView.vue';
@@ -55,12 +56,35 @@ const connectionModalOpen = ref(false);
 const editingProfile = ref<ConnectionProfile | null>(null);
 const settingsModalOpen = ref(false);
 const workspaceModalOpen = ref(false);
+const commandPaletteOpen = ref(false);
 
-// Resizable pane dimensions
-const sidebarWidth = ref(280);
-const bottomHeight = ref(285);
+// Resizable pane dimensions (persisted in localStorage)
+function readSavedNumber(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = Number(localStorage.getItem(key));
+    if (Number.isFinite(raw) && raw >= min && raw <= max) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+const sidebarWidth = ref(readSavedNumber('phyds:sidebarWidth', 280, 210, 520));
+const bottomHeight = ref(readSavedNumber('phyds:bottomHeight', 285, 150, 560));
 let resizingSidebar = false;
 let resizingBottom = false;
+
+const tabCtxMenu = ref<{ x: number; y: number; tabId: string; pinned: boolean } | null>(null);
+
+function openTabContextMenu(e: MouseEvent, tabId: string, pinned: boolean) {
+  const x = Math.min(e.clientX, window.innerWidth - 210);
+  const y = Math.min(e.clientY, window.innerHeight - 240);
+  tabCtxMenu.value = { x: Math.max(8, x), y: Math.max(8, y), tabId, pinned };
+}
+
+function closeTabContextMenu() {
+  tabCtxMenu.value = null;
+}
 
 function openNewConnection() {
   editingProfile.value = null;
@@ -82,11 +106,31 @@ function onPointerMove(e: MouseEvent) {
 }
 
 function onPointerUp() {
+  if (resizingSidebar) {
+    try {
+      localStorage.setItem('phyds:sidebarWidth', String(sidebarWidth.value));
+    } catch {
+      // ignore
+    }
+  }
+  if (resizingBottom) {
+    try {
+      localStorage.setItem('phyds:bottomHeight', String(bottomHeight.value));
+    } catch {
+      // ignore
+    }
+  }
   resizingSidebar = false;
   resizingBottom = false;
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') tabCtxMenu.value = null;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    commandPaletteOpen.value = !commandPaletteOpen.value;
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't' && e.shiftKey) {
     e.preventDefault();
     workspaceStore.restoreLastClosedTab();
@@ -104,6 +148,7 @@ onMounted(async () => {
   window.addEventListener('mousemove', onPointerMove);
   window.addEventListener('mouseup', onPointerUp);
   window.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('click', closeTabContextMenu);
   await settingsStore.load();
   await connStore.loadAll();
 });
@@ -112,6 +157,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousemove', onPointerMove);
   window.removeEventListener('mouseup', onPointerUp);
   window.removeEventListener('keydown', onGlobalKeydown);
+  window.removeEventListener('click', closeTabContextMenu);
 });
 </script>
 
@@ -122,6 +168,7 @@ onBeforeUnmount(() => {
       @open-connection-modal="openNewConnection"
       @open-settings="settingsModalOpen = true"
       @open-workspaces="workspaceModalOpen = true"
+      @open-command-palette="commandPaletteOpen = true"
     />
 
     <!-- Global Indeterminate Loading Strip -->
@@ -162,6 +209,8 @@ onBeforeUnmount(() => {
                   : 'border-transparent text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
               "
               @click="workspaceStore.activeTabId = tab.id"
+              @auxclick.middle.prevent="workspaceStore.closeTab(tab.id)"
+              @contextmenu.prevent.stop="openTabContextMenu($event, tab.id, tab.pinned)"
             >
               <Loader2
                 v-if="tab.runningQueryId"
@@ -356,6 +405,73 @@ onBeforeUnmount(() => {
     />
     <SettingsModal :open="settingsModalOpen" @close="settingsModalOpen = false" />
     <WorkspaceManagerModal :open="workspaceModalOpen" @close="workspaceModalOpen = false" />
+    <!-- Tab Right-Click Context Menu -->
+    <div
+      v-if="tabCtxMenu"
+      :style="{ left: `${tabCtxMenu.x}px`, top: `${tabCtxMenu.y}px` }"
+      class="fixed z-50 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl py-1 text-xs"
+      @click.stop="closeTabContextMenu"
+    >
+      <button
+        type="button"
+        class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+        @click="workspaceStore.togglePinTab(tabCtxMenu.tabId)"
+      >
+        <Pin class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+        <span>{{ tabCtxMenu.pinned ? 'Unpin Tab' : 'Pin Tab' }}</span>
+      </button>
+      <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+      <button
+        type="button"
+        :disabled="tabCtxMenu.pinned"
+        class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2"
+        @click="workspaceStore.closeTab(tabCtxMenu.tabId)"
+      >
+        <X class="w-3.5 h-3.5 shrink-0" />
+        <span>Close</span>
+      </button>
+      <button
+        type="button"
+        class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+        @click="workspaceStore.closeOtherTabs(tabCtxMenu.tabId)"
+      >
+        Close Others
+      </button>
+      <button
+        type="button"
+        class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+        @click="workspaceStore.closeTabsToRight(tabCtxMenu.tabId)"
+      >
+        Close to the Right
+      </button>
+      <button
+        type="button"
+        class="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-500"
+        @click="workspaceStore.closeAllUnpinnedTabs()"
+      >
+        Close All Unpinned
+      </button>
+      <template v-if="workspaceStore.closedTabsStack.length > 0">
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="workspaceStore.restoreLastClosedTab()"
+        >
+          <RotateCcw class="w-3.5 h-3.5 shrink-0" />
+          <span>Reopen Closed Tab</span>
+        </button>
+      </template>
+    </div>
+
+    <CommandPaletteModal
+      :open="commandPaletteOpen"
+      @close="commandPaletteOpen = false"
+      @open-connection-modal="openNewConnection"
+      @open-settings="settingsModalOpen = true"
+      @open-workspaces="workspaceModalOpen = true"
+    />
+
     <ToastHost />
   </div>
 </template>

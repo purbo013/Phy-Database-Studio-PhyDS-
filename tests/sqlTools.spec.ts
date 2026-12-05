@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import {
+  extractSqlParameters,
   formatBytes,
   formatRowsForClipboard,
   formatSql,
+  substituteSqlParameters,
 } from '@/services/sqlTools';
 import { normalizeAppError } from '@/services/api';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
@@ -41,6 +43,26 @@ describe('sqlTools utilities', () => {
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(2048)).toBe('2.0 KB');
     expect(formatBytes(5 * 1024 * 1024)).toBe('5.0 MB');
+  });
+
+  it('extracts and substitutes named SQL parameters while ignoring strings, comments, and casts', () => {
+    const sql = `
+      -- ignore :comment_param
+      SELECT id::text, ':literal_param' AS s
+      FROM users
+      WHERE id = :user_id AND name = :user_name AND deleted_at IS NOT :deleted
+    `;
+    expect(extractSqlParameters(sql)).toEqual(['user_id', 'user_name', 'deleted']);
+
+    const bound = substituteSqlParameters(sql, {
+      user_id: { value: '42', isNull: false, raw: false },
+      user_name: { value: "O'Brien", isNull: false, raw: false },
+      deleted: { value: '', isNull: true, raw: false },
+    });
+    expect(bound).toContain('id::text');
+    expect(bound).toContain("':literal_param'");
+    expect(bound).toContain('-- ignore :comment_param');
+    expect(bound).toContain("WHERE id = 42 AND name = 'O''Brien' AND deleted_at IS NOT NULL");
   });
 });
 

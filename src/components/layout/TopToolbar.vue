@@ -19,6 +19,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Settings,
   Shield,
   ShieldCheck,
@@ -37,6 +38,7 @@ const emit = defineEmits<{
   (e: 'open-connection-modal'): void;
   (e: 'open-settings'): void;
   (e: 'open-workspaces'): void;
+  (e: 'open-command-palette'): void;
 }>();
 
 const activityStore = useActivityStore();
@@ -537,6 +539,16 @@ async function handleRollbackTx() {
         <ShieldCheck class="w-3.5 h-3.5" />
         Read-Only
       </span>
+
+      <button
+        type="button"
+        title="Command Palette / Quick Jump (Ctrl+K)"
+        class="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-300 inline-flex items-center gap-1.5"
+        @click="emit('open-command-palette')"
+      >
+        <Search class="w-3.5 h-3.5" />
+        <kbd class="text-[10px] font-mono text-slate-400">Ctrl+K</kbd>
+      </button>
 
       <button
         type="button"

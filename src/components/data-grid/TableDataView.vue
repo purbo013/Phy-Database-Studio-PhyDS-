@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowDown,
@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Columns3,
   Download,
   Filter,
   KeyRound,
@@ -19,6 +20,7 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-vue-next';
 import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
 import FilterBuilderBar from '@/components/data-grid/FilterBuilderBar.vue';
@@ -57,6 +59,41 @@ const sort = ref<SortSpec | null>(null);
 const quickSearch = ref('');
 const showFilterBuilder = ref(false);
 const filterGroup = ref<FilterGroup>({ logic: 'AND', rules: [] });
+const hiddenColumns = reactive<Record<string, boolean>>({});
+const columnsMenuOpen = ref(false);
+const columnsMenuRef = ref<HTMLElement | null>(null);
+
+const visibleColumnEntries = computed(() => {
+  const cols = pageData.value?.columns ?? [];
+  return cols
+    .map((col, cIdx) => ({ col, cIdx }))
+    .filter(({ col }) => !hiddenColumns[col.name]);
+});
+
+const hiddenColumnCount = computed(() => {
+  const cols = pageData.value?.columns ?? [];
+  return cols.filter((c) => hiddenColumns[c.name]).length;
+});
+
+function showAllColumns() {
+  Object.keys(hiddenColumns).forEach((k) => delete hiddenColumns[k]);
+}
+
+function handleColMenuDocClick(e: MouseEvent) {
+  if (!columnsMenuOpen.value) return;
+  if (columnsMenuRef.value && !columnsMenuRef.value.contains(e.target as Node)) {
+    columnsMenuOpen.value = false;
+  }
+}
+
+function handleColMenuKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') columnsMenuOpen.value = false;
+}
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', handleColMenuDocClick);
+  document.removeEventListener('keydown', handleColMenuKeydown);
+});
 
 // Staged CRUD state
 const editedCells = reactive<Record<string, Record<string, unknown>>>({});
@@ -131,7 +168,11 @@ async function fetchPage() {
   }
 }
 
-onMounted(fetchPage);
+onMounted(() => {
+  document.addEventListener('click', handleColMenuDocClick);
+  document.addEventListener('keydown', handleColMenuKeydown);
+  fetchPage();
+});
 
 watch(
   () => [props.tab.id, page.value, pageSize.value] as const,
@@ -326,18 +367,33 @@ async function applyPendingChanges() {
   }
 }
 
-function copySelectedRowAsSql() {
+function copySelectedRowAs(format: 'sql' | 'json' | 'csv') {
   if (selectedRowIdx.value === null || !pageData.value) return;
   const quote = session.value?.capabilities.identifierQuote ?? '`';
   const text = formatRowsForClipboard(
     pageData.value.columns,
     [pageData.value.rows[selectedRowIdx.value]],
-    'sql',
+    format,
     tableRef.value.table,
     quote,
   );
   navigator.clipboard.writeText(text);
-  toasts.push({ kind: 'info', title: 'Copied selected row as SQL INSERT' });
+  toasts.push({
+    kind: 'info',
+    title: `Copied selected row as ${format === 'sql' ? 'SQL INSERT' : format.toUpperCase()}`,
+  });
+}
+
+function copyCellValue(rIdx: number, cIdx: number) {
+  const val = getEffectiveCellValue(rIdx, cIdx);
+  const text =
+    val === null || val === undefined
+      ? 'NULL'
+      : typeof val === 'object'
+        ? JSON.stringify(val)
+        : String(val);
+  navigator.clipboard.writeText(text);
+  toasts.push({ kind: 'info', title: 'Copied cell value' });
 }
 </script>
 
@@ -376,9 +432,68 @@ function copySelectedRowAsSql() {
             v-model="quickSearch"
             type="text"
             placeholder="Quick search rows..."
-            class="pl-8 pr-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 w-48 focus:outline-none focus:border-blue-500"
+            class="pl-8 pr-7 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 w-48 focus:outline-none focus:border-blue-500"
             @keyup.enter="page = 1; fetchPage()"
           />
+          <button
+            v-if="quickSearch"
+            type="button"
+            title="Clear search"
+            class="absolute right-1.5 top-1.5 p-0.5 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            @click="quickSearch = ''; page = 1; fetchPage()"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <!-- Column Visibility Picker -->
+        <div v-if="pageData && pageData.columns.length > 0" ref="columnsMenuRef" class="relative">
+          <button
+            type="button"
+            class="px-2.5 py-1.5 rounded-md border transition inline-flex items-center gap-1"
+            :class="
+              hiddenColumnCount > 0
+                ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                : 'border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+            "
+            title="Show / Hide Columns"
+            @click.stop="columnsMenuOpen = !columnsMenuOpen"
+          >
+            <Columns3 class="w-3.5 h-3.5" />
+            Columns
+            <span v-if="hiddenColumnCount > 0" class="font-bold">
+              ({{ visibleColumnEntries.length }}/{{ pageData.columns.length }})
+            </span>
+          </button>
+          <div
+            v-if="columnsMenuOpen"
+            class="absolute left-0 mt-1.5 w-56 max-h-72 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl p-2 z-50 space-y-1 text-xs"
+            @click.stop
+          >
+            <div class="flex items-center justify-between pb-1 border-b border-slate-200 dark:border-slate-800 text-[10px]">
+              <span class="font-semibold text-slate-400 uppercase">Visible Columns</span>
+              <button
+                type="button"
+                class="text-blue-500 hover:underline"
+                @click="showAllColumns"
+              >
+                Show All
+              </button>
+            </div>
+            <label
+              v-for="col in pageData.columns"
+              :key="col.name"
+              class="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer font-mono text-[11px]"
+            >
+              <input
+                type="checkbox"
+                :checked="!hiddenColumns[col.name]"
+                class="rounded"
+                @change="hiddenColumns[col.name] = !($event.target as HTMLInputElement).checked"
+              />
+              <span class="truncate">{{ col.name }}</span>
+            </label>
+          </div>
         </div>
 
         <div class="h-4 w-px bg-slate-300 dark:bg-slate-700 mx-1" />
@@ -402,14 +517,29 @@ function copySelectedRowAsSql() {
           Delete Row
         </button>
 
-        <button
-          v-if="selectedRowIdx !== null"
-          type="button"
-          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
-          @click="copySelectedRowAsSql"
-        >
-          Copy INSERT
-        </button>
+        <template v-if="selectedRowIdx !== null">
+          <button
+            type="button"
+            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+            @click="copySelectedRowAs('sql')"
+          >
+            Copy INSERT
+          </button>
+          <button
+            type="button"
+            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+            @click="copySelectedRowAs('json')"
+          >
+            JSON
+          </button>
+          <button
+            type="button"
+            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+            @click="copySelectedRowAs('csv')"
+          >
+            CSV
+          </button>
+        </template>
       </div>
 
       <!-- Right Actions: Pending CRUD + Structure + Export -->
@@ -533,7 +663,7 @@ function copySelectedRowAsSql() {
           <tr>
             <th class="px-2.5 py-1.5 w-10 text-slate-400 font-normal border-r border-slate-200 dark:border-slate-800">#</th>
             <th
-              v-for="col in pageData.columns"
+              v-for="{ col } in visibleColumnEntries"
               :key="col.name"
               class="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
               @click="toggleSort(col.name)"
@@ -569,7 +699,7 @@ function copySelectedRowAsSql() {
           >
             <td class="px-2.5 py-1 text-emerald-500 font-bold border-r border-emerald-500/20">+</td>
             <td
-              v-for="col in pageData.columns"
+              v-for="{ col } in visibleColumnEntries"
               :key="col.name"
               class="px-2 py-1 border-r border-emerald-500/20"
             >
@@ -584,7 +714,7 @@ function copySelectedRowAsSql() {
 
           <!-- Existing Page Rows -->
           <tr
-            v-for="(row, rIdx) in pageData.rows"
+            v-for="(_row, rIdx) in pageData.rows"
             :key="rIdx"
             class="border-b border-slate-100 dark:border-slate-800/70 transition-colors"
             :class="[
@@ -600,11 +730,13 @@ function copySelectedRowAsSql() {
               {{ (page - 1) * pageSize + rIdx + 1 }}
             </td>
             <td
-              v-for="(_cell, cIdx) in row"
+              v-for="{ cIdx } in visibleColumnEntries"
               :key="cIdx"
               class="px-3 py-1 border-r border-slate-100 dark:border-slate-800/70 max-w-xs truncate"
               :class="isCellDirty(rIdx, cIdx) ? 'bg-amber-500/20 font-semibold' : ''"
+              title="Double-click to edit · Right-click to copy cell"
               @dblclick="startCellEdit(rIdx, cIdx)"
+              @contextmenu.prevent.stop="copyCellValue(rIdx, cIdx)"
             >
               <!-- Inline Editor -->
               <div

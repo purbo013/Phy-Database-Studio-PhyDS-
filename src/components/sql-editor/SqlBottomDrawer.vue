@@ -64,6 +64,7 @@ const snippetDraft = ref<SqlSnippet>({
 const logs = ref<LogEntry[]>([]);
 const loadingLogs = ref(false);
 const logLevelFilter = ref<string>('ALL');
+const logSearch = ref('');
 
 watch(
   () => props.tab.lastResponse,
@@ -233,8 +234,16 @@ async function deleteCustomSnippet(id: string) {
 }
 
 const filteredLogs = computed(() => {
-  if (logLevelFilter.value === 'ALL') return logs.value;
-  return logs.value.filter((l) => l.level === logLevelFilter.value);
+  const q = logSearch.value.trim().toLowerCase();
+  return logs.value.filter((l) => {
+    if (logLevelFilter.value !== 'ALL' && l.level !== logLevelFilter.value) return false;
+    if (!q) return true;
+    return (
+      l.module.toLowerCase().includes(q) ||
+      (l.connectionName ?? '').toLowerCase().includes(q) ||
+      l.message.toLowerCase().includes(q)
+    );
+  });
 });
 
 async function exportSanitizedLogs() {
@@ -687,6 +696,12 @@ async function exportSanitizedLogs() {
             <option value="WARN">WARN</option>
             <option value="ERROR">ERROR</option>
           </select>
+          <input
+            v-model="logSearch"
+            type="text"
+            placeholder="Filter module, connection, or message..."
+            class="w-64 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2.5 py-1 text-xs focus:outline-none focus:border-blue-500"
+          />
           <button
             type="button"
             class="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 inline-flex items-center gap-1"

@@ -222,7 +222,7 @@ impl MysqlSession {
         if let Some(conn) = tx_guard.as_mut() {
             if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
                 let use_sql = format!("USE {}", quote_ident(db, self.engine()));
-                let _ = sqlx::query(&use_sql).execute(&mut **conn).await;
+                let _ = sqlx::Executor::execute(&mut **conn, use_sql.as_str()).await;
             }
             if let Ok(cid) = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
                 .fetch_one(&mut **conn)
@@ -244,8 +244,7 @@ impl MysqlSession {
                     stmt_start,
                 ))
             } else {
-                let done = sqlx::query(effective_sql)
-                    .execute(&mut **conn)
+                let done = sqlx::Executor::execute(&mut **conn, effective_sql)
                     .await
                     .map_err(|e| AppError::from_sqlx(e, self.label()))?;
                 let affected = done.rows_affected();
@@ -270,7 +269,7 @@ impl MysqlSession {
 
             if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
                 let use_sql = format!("USE {}", quote_ident(db, self.engine()));
-                let _ = sqlx::query(&use_sql).execute(&mut *conn).await;
+                let _ = sqlx::Executor::execute(&mut *conn, use_sql.as_str()).await;
             }
             if let Ok(cid) = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
                 .fetch_one(&mut *conn)
@@ -286,8 +285,7 @@ impl MysqlSession {
                     .map_err(|e| AppError::from_sqlx(e, self.label()))?;
                 Self::rows_to_result(idx, effective_sql, rows, opts.limit, stmt_start)
             } else {
-                let done = sqlx::query(effective_sql)
-                    .execute(&mut *conn)
+                let done = sqlx::Executor::execute(&mut *conn, effective_sql)
                     .await
                     .map_err(|e| AppError::from_sqlx(e, self.label()))?;
                 let affected = done.rows_affected();
@@ -946,7 +944,7 @@ impl DriverSession for MysqlSession {
         let cid = self.active_conn_id.swap(0, Ordering::SeqCst);
         if cid > 0 {
             let kill_sql = format!("KILL QUERY {}", cid);
-            let _ = sqlx::query(&kill_sql).execute(&self.pool).await;
+            let _ = sqlx::Executor::execute(&self.pool, kill_sql.as_str()).await;
         }
         Ok(())
     }
@@ -963,8 +961,7 @@ impl DriverSession for MysqlSession {
             .acquire()
             .await
             .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-        sqlx::query("START TRANSACTION")
-            .execute(&mut *conn)
+        sqlx::Executor::execute(&mut *conn, "START TRANSACTION")
             .await
             .map_err(|e| AppError::from_sqlx(e, self.label()))?;
         *guard = Some(conn);
@@ -974,8 +971,7 @@ impl DriverSession for MysqlSession {
     async fn commit_transaction(&self) -> AppResult<()> {
         let mut guard = self.tx_conn.lock().await;
         if let Some(mut conn) = guard.take() {
-            sqlx::query("COMMIT")
-                .execute(&mut *conn)
+            sqlx::Executor::execute(&mut *conn, "COMMIT")
                 .await
                 .map_err(|e| AppError::from_sqlx(e, self.label()))?;
         }
@@ -985,7 +981,7 @@ impl DriverSession for MysqlSession {
     async fn rollback_transaction(&self) -> AppResult<()> {
         let mut guard = self.tx_conn.lock().await;
         if let Some(mut conn) = guard.take() {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
         }
         Ok(())
     }
