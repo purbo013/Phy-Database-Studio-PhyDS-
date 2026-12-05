@@ -1,0 +1,1025 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue';
+import {
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Database,
+  Edit3,
+  Eye,
+  FileCode2,
+  Folder,
+  Layers,
+  Loader2,
+  Lock,
+  Network,
+  Play,
+  Plug,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Search,
+  Star,
+  Table2,
+  Trash2,
+  Unplug,
+  Wrench,
+  Zap,
+} from 'lucide-vue-next';
+import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
+import { backendApi, normalizeAppError } from '@/services/api';
+import { formatBytes } from '@/services/sqlTools';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { useToastStore } from '@/stores/toastStore';
+import { useWorkspaceStore } from '@/stores/workspaceStore';
+import type {
+  ActiveSessionInfo,
+  ConnectionProfile,
+  ObjectItem,
+  SchemaObjects,
+  TableRef,
+} from '@/types/database';
+
+const emit = defineEmits<{
+  (e: 'new-connection'): void;
+  (e: 'edit-connection', profile: ConnectionProfile): void;
+}>();
+
+const connStore = useConnectionStore();
+const workspaceStore = useWorkspaceStore();
+const toasts = useToastStore();
+
+const filterQuery = ref('');
+const expandedSessions = reactive<Record<string, boolean>>({});
+const expandedDbs = reactive<Record<string, boolean>>({});
+const expandedSchemas = reactive<Record<string, boolean>>({});
+const expandedCategories = reactive<Record<string, boolean>>({});
+const loadingNode = reactive<Record<string, boolean>>({});
+const generatingDdlKey = ref<string | null>(null);
+const disconnectingSessionId = ref<string | null>(null);
+const anyExplorerBusy = computed(
+  () =>
+    connStore.initializing ||
+    Boolean(connStore.connectingProfileId) ||
+    Boolean(generatingDdlKey.value) ||
+    Object.values(loadingNode).some(Boolean),
+);
+const confirmDeleteProfile = ref<ConnectionProfile | null>(null);
+const deleteVaultSecrets = ref(true);
+
+const createDbModal = ref<{ session: ActiveSessionInfo; name: string; charset: string } | null>(null);
+const creatingDb = ref(false);
+const confirmDropObject = ref<{
+  session: ActiveSessionInfo;
+  kind: string;
+  name: string;
+  database?: string | null;
+  schema?: string | null;
+} | null>(null);
+const droppingObject = ref(false);
+
+const searchTerm = computed(() => filterQuery.value.trim().toLowerCase());
+
+const ENGINE_LABELS: Record<string, string> = {
+  mysql: 'MySQL',
+  mariadb: 'MariaDB',
+  postgres: 'PostgreSQL',
+  sqlite: 'SQLite',
+  mssql: 'SQL Server',
+  cockroachdb: 'CockroachDB',
+};
+
+function engineLabel(engine: string): string {
+  return ENGINE_LABELS[engine] ?? engine;
+}
+
+function has(text: string | null | undefined): boolean {
+  return (text ?? '').toLowerCase().includes(searchTerm.value);
+}
+
+function objectLists(o: SchemaObjects): [string, ObjectItem[]][] {
+  return [
+    ['tables', o.tables],
+    ['views', o.views],
+    ['functions', o.functions],
+    ['procedures', o.procedures],
+    ['triggers', o.triggers],
+    ['sequences', o.sequences],
+  ];
+}
+
+function objectsMatch(o: SchemaObjects): boolean {
+  return objectLists(o).some(([, list]) => list.some((i) => has(i.name)));
+}
+
+/** True when the connection itself (name, host, engine, file, default DB) matches. */
+function profileMatchesSelf(p: ConnectionProfile): boolean {
+  return (
+    has(p.name) ||
+    has(p.host) ||
+    has(p.engine) ||
+    has(p.filePath) ||
+    has(p.defaultDatabase) ||
+    has(p.username)
+  );
+}
+
+function dbHasObjectMatch(sessionId: string, dbName: string): boolean {
+  const cache = connStore.explorerCache[sessionId];
+  if (!cache) return false;
+  return Object.entries(cache.objectsByKey).some(
+    ([key, o]) => key.startsWith(`${dbName}::`) && objectsMatch(o),
+  );
+}
+
+/** Connection is shown if it matches itself, or any loaded database/table under it matches. */
+function profileHasDescendantMatch(p: ConnectionProfile): boolean {
+  const s = connStore.sessions.find((x) => x.profileId === p.id);
+  const cache = s ? connStore.explorerCache[s.sessionId] : undefined;
+  if (!s || !cache) return false;
+  return cache.databases.some((d) => has(d.name) || dbHasObjectMatch(s.sessionId, d.name));
+}
+
+const filteredProfiles = computed(() => {
+  if (!searchTerm.value) return connStore.profiles;
+  return connStore.profiles.filter(
+    (p) => profileMatchesSelf(p) || profileHasDescendantMatch(p),
+  );
+});
+
+function visibleDatabases(p: ConnectionProfile) {
+  const s = connStore.sessions.find((x) => x.profileId === p.id);
+  const dbs = s ? (connStore.explorerCache[s.sessionId]?.databases ?? []) : [];
+  if (!searchTerm.value || profileMatchesSelf(p)) return dbs;
+  return dbs.filter((d) => has(d.name) || dbHasObjectMatch(s!.sessionId, d.name));
+}
+
+/** When the connection or database name matched, show all of its objects instead of filtering. */
+function ownerMatched(p: ConnectionProfile, dbName: string): boolean {
+  return profileMatchesSelf(p) || has(dbName);
+}
+
+// Auto-expand the tree down to every loaded match while the user types.
+watch(filterQuery, () => {
+  if (!searchTerm.value) return;
+  for (const prof of connStore.profiles) {
+    const s = connStore.sessions.find((x) => x.profileId === prof.id);
+    const cache = s ? connStore.explorerCache[s.sessionId] : undefined;
+    if (!s || !cache) continue;
+
+    let any = profileMatchesSelf(prof);
+    for (const db of cache.databases) {
+      let dbAny = false;
+      for (const [key, o] of Object.entries(cache.objectsByKey)) {
+        if (!key.startsWith(`${db.name}::`) || !objectsMatch(o)) continue;
+        dbAny = true;
+        const base = `${s.sessionId}::${db.name}`;
+        let prefix = base;
+        if (s.capabilities.supportsSchemas) {
+          prefix = `${base}::${key.slice(db.name.length + 2)}`;
+          expandedSchemas[prefix] = true;
+        }
+        for (const [cat, list] of objectLists(o)) {
+          if (list.some((i) => has(i.name))) expandedCategories[`${prefix}::${cat}`] = true;
+        }
+      }
+      if (dbAny) expandedDbs[`${s.sessionId}::${db.name}`] = true;
+      if (dbAny || has(db.name)) any = true;
+    }
+    if (any) expandedSessions[s.sessionId] = true;
+  }
+});
+
+function sessionForProfile(profileId: string): ActiveSessionInfo | undefined {
+  return connStore.sessions.find((s) => s.profileId === profileId);
+}
+
+async function toggleProfileConnection(profile: ConnectionProfile) {
+  const active = sessionForProfile(profile.id);
+  if (active) {
+    connStore.selectSession(active.sessionId);
+    const next = !expandedSessions[active.sessionId];
+    expandedSessions[active.sessionId] = next;
+    if (next) {
+      await ensureSessionExpanded(active);
+    }
+    return;
+  }
+
+  const session = await connStore.connect(profile.id);
+  if (session) {
+    expandedSessions[session.sessionId] = true;
+    await ensureSessionExpanded(session);
+  }
+}
+
+async function ensureSessionExpanded(session: ActiveSessionInfo) {
+  loadingNode[session.sessionId] = true;
+  try {
+    const dbs = await connStore.loadDatabases(session.sessionId);
+    if (dbs.length === 1) {
+      const dbKey = `${session.sessionId}::${dbs[0].name}`;
+      expandedDbs[dbKey] = true;
+      await toggleDatabase(session, dbs[0].name, true);
+    }
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    loadingNode[session.sessionId] = false;
+  }
+}
+
+async function toggleDatabase(session: ActiveSessionInfo, dbName: string, forceOpen = false) {
+  const key = `${session.sessionId}::${dbName}`;
+  const next = forceOpen ? true : !expandedDbs[key];
+  expandedDbs[key] = next;
+  connStore.selectSession(session.sessionId);
+  connStore.activeDatabase = dbName;
+
+  if (!next) return;
+  loadingNode[key] = true;
+  try {
+    if (session.capabilities.supportsSchemas) {
+      const schemas = await connStore.loadSchemas(session.sessionId, dbName);
+      if (schemas.length > 0) {
+        const defaultSchema = schemas.find((s) => s.name === 'public')?.name ?? schemas[0].name;
+        const sKey = `${session.sessionId}::${dbName}::${defaultSchema}`;
+        expandedSchemas[sKey] = true;
+        connStore.activeSchema = defaultSchema;
+        await connStore.loadObjects(session.sessionId, dbName, defaultSchema);
+        expandedCategories[`${sKey}::tables`] = true;
+      }
+    } else {
+      await connStore.loadObjects(session.sessionId, dbName, dbName);
+      expandedCategories[`${key}::tables`] = true;
+    }
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    loadingNode[key] = false;
+  }
+}
+
+async function toggleSchema(session: ActiveSessionInfo, dbName: string, schemaName: string) {
+  const sKey = `${session.sessionId}::${dbName}::${schemaName}`;
+  const next = !expandedSchemas[sKey];
+  expandedSchemas[sKey] = next;
+  connStore.selectSession(session.sessionId);
+  connStore.activeDatabase = dbName;
+  connStore.activeSchema = schemaName;
+
+  if (!next) return;
+  loadingNode[sKey] = true;
+  try {
+    await connStore.loadObjects(session.sessionId, dbName, schemaName);
+    expandedCategories[`${sKey}::tables`] = true;
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    loadingNode[sKey] = false;
+  }
+}
+
+function getObjects(sessionId: string, dbName: string, schemaName?: string): SchemaObjects | null {
+  const cache = connStore.explorerCache[sessionId];
+  if (!cache) return null;
+  const key = `${dbName}::${schemaName ?? dbName}`;
+  return cache.objectsByKey[key] ?? null;
+}
+
+function filterItems(items: ObjectItem[], showAll = false): ObjectItem[] {
+  const q = filterQuery.value.trim().toLowerCase();
+  if (!q || showAll) return items;
+  return items.filter((i) => i.name.toLowerCase().includes(q));
+}
+
+async function refreshSessionExplorer(session: ActiveSessionInfo) {
+  connStore.clearMetadataCache(session.sessionId);
+  await ensureSessionExpanded(session);
+  toasts.push({ kind: 'info', title: `Refreshed metadata for ${session.profileName}` });
+}
+
+function openTableData(session: ActiveSessionInfo, item: ObjectItem) {
+  connStore.selectSession(session.sessionId);
+  const tref: TableRef = {
+    database: item.database ?? connStore.activeDatabase,
+    schema: item.schema ?? connStore.activeSchema,
+    table: item.name,
+  };
+  workspaceStore.openTableDataTab(session.sessionId, tref);
+}
+
+function openTableStructure(session: ActiveSessionInfo, item: ObjectItem) {
+  connStore.selectSession(session.sessionId);
+  const tref: TableRef = {
+    database: item.database ?? connStore.activeDatabase,
+    schema: item.schema ?? connStore.activeSchema,
+    table: item.name,
+  };
+  workspaceStore.openTableStructureTab(session.sessionId, tref);
+}
+
+async function generateTableDdl(session: ActiveSessionInfo, item: ObjectItem) {
+  const key = `${session.sessionId}::${item.name}`;
+  generatingDdlKey.value = key;
+  try {
+    const ddl = await backendApi.inspectObjectDdl(
+      session.sessionId,
+      item.kind,
+      item.name,
+      item.database ?? connStore.activeDatabase,
+      item.schema ?? connStore.activeSchema,
+    );
+    workspaceStore.newSqlTab({
+      title: `DDL: ${item.name}`,
+      sql: ddl,
+      sessionId: session.sessionId,
+      database: item.database ?? connStore.activeDatabase,
+      schema: item.schema ?? connStore.activeSchema,
+    });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    generatingDdlKey.value = null;
+  }
+}
+
+async function submitCreateDatabase() {
+  if (!createDbModal.value || !createDbModal.value.name.trim()) return;
+  creatingDb.value = true;
+  try {
+    const { session, name, charset } = createDbModal.value;
+    await backendApi.createDatabase(session.sessionId, name.trim(), charset || null);
+    await connStore.loadDatabases(session.sessionId, true);
+    connStore.activeDatabase = name.trim();
+    createDbModal.value = null;
+    toasts.push({ kind: 'success', title: `Database '${name.trim()}' created` });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    creatingDb.value = false;
+  }
+}
+
+async function submitDropObject() {
+  if (!confirmDropObject.value) return;
+  droppingObject.value = true;
+  try {
+    const { session, kind, name, database, schema } = confirmDropObject.value;
+    await backendApi.dropDatabaseObject(session.sessionId, kind, name, database, schema);
+    if (kind === 'database') {
+      await connStore.loadDatabases(session.sessionId, true);
+    } else {
+      await connStore.loadObjects(session.sessionId, database, schema ?? database, true);
+    }
+    confirmDropObject.value = null;
+    toasts.push({ kind: 'warning', title: `Dropped ${kind} '${name}'` });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    droppingObject.value = false;
+  }
+}
+
+async function handleDisconnect(sessionId: string) {
+  disconnectingSessionId.value = sessionId;
+  try {
+    await connStore.disconnect(sessionId);
+  } finally {
+    disconnectingSessionId.value = null;
+  }
+}
+
+function copyQualifiedName(session: ActiveSessionInfo, item: ObjectItem) {
+  const q = session.capabilities.identifierQuote;
+  const ns = session.capabilities.supportsSchemas ? item.schema : item.database;
+  const text = ns ? `${q}${ns}${q}.${q}${item.name}${q}` : `${q}${item.name}${q}`;
+  navigator.clipboard.writeText(text);
+  toasts.push({ kind: 'info', title: `Copied ${text}` });
+}
+
+async function handleDuplicate(profile: ConnectionProfile) {
+  const dup = await connStore.duplicateProfile(profile.id);
+  toasts.push({
+    kind: 'info',
+    title: `Duplicated '${dup.name}' (passwords excluded for safety)`,
+  });
+}
+
+async function confirmDeleteNow() {
+  if (!confirmDeleteProfile.value) return;
+  const name = confirmDeleteProfile.value.name;
+  await connStore.deleteProfile(confirmDeleteProfile.value.id, deleteVaultSecrets.value);
+  confirmDeleteProfile.value = null;
+  toasts.push({ kind: 'info', title: `Deleted connection '${name}'` });
+}
+</script>
+
+<template>
+  <aside
+    class="h-full flex flex-col bg-slate-100/80 dark:bg-surface-900 border-r border-slate-200 dark:border-slate-800 select-none"
+  >
+    <!-- Explorer Header -->
+    <div class="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+      <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        Object Explorer
+      </span>
+      <button
+        type="button"
+        title="New Connection"
+        class="px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+        @click="emit('new-connection')"
+      >
+        <Plus class="w-3.5 h-3.5" />
+        New
+      </button>
+    </div>
+
+    <!-- Explorer Progress Strip -->
+    <IndeterminateBar :active="anyExplorerBusy" />
+
+    <!-- Search Bar -->
+    <div class="p-2 border-b border-slate-200 dark:border-slate-800">
+      <div class="relative">
+        <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+        <input
+          v-model="filterQuery"
+          type="text"
+          placeholder="Search connections, databases, or tables..."
+          class="w-full pl-8 pr-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-surface-850 border border-slate-200 dark:border-slate-700/80 focus:outline-none focus:border-blue-500"
+        />
+      </div>
+    </div>
+
+    <!-- Tree List -->
+    <div class="flex-1 overflow-y-auto p-1.5 space-y-1 text-xs">
+      <!-- Initial Startup Skeleton -->
+      <div v-if="connStore.initializing" class="p-2 space-y-2.5">
+        <div class="flex items-center gap-2 text-blue-500 font-medium px-1 py-1">
+          <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>Loading saved connections…</span>
+        </div>
+        <div
+          v-for="n in 4"
+          :key="n"
+          class="h-7 rounded-md bg-slate-200/80 dark:bg-slate-800/80 animate-pulse"
+        />
+      </div>
+
+      <div
+        v-else-if="filteredProfiles.length === 0 && searchTerm"
+        class="p-6 text-center text-slate-500 space-y-2"
+      >
+        <Search class="w-8 h-8 mx-auto opacity-40" />
+        <p class="font-medium">No results for “{{ filterQuery.trim() }}”</p>
+        <p class="text-[11px]">
+          Searches connections, databases, and tables of expanded databases. Expand a database to include its tables.
+        </p>
+      </div>
+
+      <div
+        v-else-if="filteredProfiles.length === 0"
+        class="p-6 text-center text-slate-500 space-y-2"
+      >
+        <Database class="w-8 h-8 mx-auto opacity-40" />
+        <p class="font-medium">No saved connections</p>
+        <p class="text-[11px]">Add MySQL, MariaDB, PostgreSQL, or SQLite to begin.</p>
+      </div>
+
+      <div v-for="prof in filteredProfiles" :key="prof.id" class="rounded-lg">
+        <!-- Connection Row -->
+        <div
+          class="group flex items-center justify-between px-2 py-1.5 rounded-md cursor-pointer transition border"
+          :class="
+            connStore.connectingProfileId === prof.id
+              ? 'border-blue-500/60 bg-blue-500/15 text-blue-600 dark:text-blue-300 animate-pulse'
+              : sessionForProfile(prof.id)?.sessionId === connStore.activeSessionId
+              ? 'border-transparent bg-blue-500/15 text-blue-700 dark:text-blue-300'
+              : 'border-transparent hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
+          "
+          @click="toggleProfileConnection(prof)"
+        >
+          <div class="flex items-center gap-1.5 min-w-0">
+            <Loader2
+              v-if="connStore.connectingProfileId === prof.id"
+              class="w-3.5 h-3.5 animate-spin text-blue-500 shrink-0"
+            />
+            <component
+              :is="sessionForProfile(prof.id) && expandedSessions[sessionForProfile(prof.id)!.sessionId] ? ChevronDown : ChevronRight"
+              v-else
+              class="w-3.5 h-3.5 text-slate-400 shrink-0"
+            />
+            <span
+              class="w-2.5 h-2.5 rounded-full shrink-0"
+              :style="{ backgroundColor: prof.color }"
+            />
+            <PlugZap
+              v-if="sessionForProfile(prof.id)"
+              class="w-3.5 h-3.5 text-emerald-500 shrink-0"
+            />
+            <Plug v-else class="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <div class="min-w-0 leading-tight">
+              <div class="truncate font-medium">{{ prof.name }}</div>
+              <div class="truncate text-[10px] font-normal text-slate-400">
+                {{ engineLabel(prof.engine) }}
+                <span v-if="prof.engine === 'sqlite'">· {{ (prof.filePath ?? '').split(/[\\/]/).pop() }}</span>
+                <span v-else>· {{ prof.host }}:{{ prof.port }}</span>
+              </div>
+            </div>
+            <span
+              v-if="connStore.connectingProfileId === prof.id"
+              class="px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-500 text-[10px] font-semibold shrink-0"
+            >
+              Connecting…
+            </span>
+            <Star v-if="prof.isFavorite" class="w-3 h-3 text-amber-400 fill-amber-400 shrink-0" />
+            <Lock
+              v-if="prof.readOnly"
+              title="Read-Only Mode"
+              class="w-3 h-3 text-amber-500 shrink-0"
+            />
+          </div>
+
+          <!-- Hover Quick Actions -->
+          <div
+            class="hidden group-hover:flex items-center gap-0.5 shrink-0"
+            @click.stop
+          >
+            <button
+              v-if="sessionForProfile(prof.id)"
+              type="button"
+              title="Refresh Metadata"
+              class="p-1 rounded hover:bg-slate-300/60 dark:hover:bg-slate-700"
+              @click="refreshSessionExplorer(sessionForProfile(prof.id)!)"
+            >
+              <RefreshCw
+                class="w-3 h-3"
+                :class="loadingNode[sessionForProfile(prof.id)!.sessionId] ? 'animate-spin text-blue-500' : ''"
+              />
+            </button>
+            <button
+              v-if="sessionForProfile(prof.id)"
+              type="button"
+              title="Disconnect"
+              class="p-1 rounded hover:bg-rose-500/20 text-rose-500"
+              @click="handleDisconnect(sessionForProfile(prof.id)!.sessionId)"
+            >
+              <Loader2
+                v-if="disconnectingSessionId === sessionForProfile(prof.id)!.sessionId"
+                class="w-3 h-3 animate-spin"
+              />
+              <Unplug v-else class="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              title="Edit Connection"
+              class="p-1 rounded hover:bg-slate-300/60 dark:hover:bg-slate-700"
+              @click="emit('edit-connection', prof)"
+            >
+              <Edit3 class="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              title="Duplicate Profile"
+              class="p-1 rounded hover:bg-slate-300/60 dark:hover:bg-slate-700"
+              @click="handleDuplicate(prof)"
+            >
+              <Copy class="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              title="Delete Connection"
+              class="p-1 rounded hover:bg-rose-500/20 text-rose-500"
+              @click="confirmDeleteProfile = prof"
+            >
+              <Trash2 class="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+
+        <!-- Expanded Connected Database Tree -->
+        <div
+          v-if="sessionForProfile(prof.id) && expandedSessions[sessionForProfile(prof.id)!.sessionId]"
+          class="pl-4 pr-1 py-1 space-y-0.5 border-l border-slate-200 dark:border-slate-800 ml-3"
+        >
+          <div
+            v-if="loadingNode[sessionForProfile(prof.id)!.sessionId]"
+            class="px-2 py-1.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center gap-2 text-[11px]"
+          >
+            <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span>Loading databases…</span>
+          </div>
+
+          <div
+            v-if="connStore.explorerCache[sessionForProfile(prof.id)!.sessionId]?.fromCache"
+            class="px-2 py-0.5 text-[10px] text-slate-400 flex items-center justify-between"
+          >
+            <span>Cached metadata</span>
+            <button
+              type="button"
+              class="text-blue-500 hover:underline"
+              @click="refreshSessionExplorer(sessionForProfile(prof.id)!)"
+            >
+              Refresh
+            </button>
+          </div>
+
+          <div
+            v-if="sessionForProfile(prof.id)!.capabilities.supportsDatabases"
+            class="px-2 py-0.5 flex items-center justify-between"
+          >
+            <button
+              type="button"
+              class="text-[11px] text-blue-500 hover:underline inline-flex items-center gap-1 font-medium"
+              @click="
+                createDbModal = {
+                  session: sessionForProfile(prof.id)!,
+                  name: '',
+                  charset: ['postgres', 'cockroachdb'].includes(sessionForProfile(prof.id)!.server.engine) ? 'UTF8' : 'utf8mb4',
+                }
+              "
+            >
+              <Plus class="w-3 h-3" />
+              Create Database
+            </button>
+          </div>
+
+          <div
+            v-for="db in visibleDatabases(prof)"
+            :key="db.name"
+          >
+            <div
+              class="group/db flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800/70 cursor-pointer"
+              :class="connStore.activeDatabase === db.name && connStore.activeSessionId === sessionForProfile(prof.id)!.sessionId ? 'font-semibold text-blue-600 dark:text-blue-400' : ''"
+              @click="toggleDatabase(sessionForProfile(prof.id)!, db.name)"
+            >
+              <div class="flex items-center gap-1.5 min-w-0">
+                <Loader2
+                  v-if="loadingNode[`${sessionForProfile(prof.id)!.sessionId}::${db.name}`]"
+                  class="w-3 h-3 animate-spin text-blue-500 shrink-0"
+                />
+                <component
+                  :is="expandedDbs[`${sessionForProfile(prof.id)!.sessionId}::${db.name}`] ? ChevronDown : ChevronRight"
+                  v-else
+                  class="w-3 h-3 text-slate-400 shrink-0"
+                />
+                <Database class="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                <span class="truncate">{{ db.name }}</span>
+              </div>
+              <div class="flex items-center gap-1 shrink-0" @click.stop>
+                <div class="hidden group-hover/db:flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    title="New Table in this Database"
+                    class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                    @click="workspaceStore.openTableDesignerTab(sessionForProfile(prof.id)!.sessionId, { database: db.name })"
+                  >
+                    <Plus class="w-3 h-3 text-emerald-500" />
+                  </button>
+                  <button
+                    type="button"
+                    title="Open ERD Diagram"
+                    class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                    @click="workspaceStore.openErdTab(sessionForProfile(prof.id)!.sessionId, db.name)"
+                  >
+                    <Network class="w-3 h-3 text-cyan-500" />
+                  </button>
+                </div>
+                <span v-if="db.sizeBytes" class="text-[10px] text-slate-400 ml-1">
+                  {{ formatBytes(db.sizeBytes) }}
+                </span>
+              </div>
+            </div>
+
+            <!-- PostgreSQL Schemas Level -->
+            <div
+              v-if="expandedDbs[`${sessionForProfile(prof.id)!.sessionId}::${db.name}`]"
+              class="pl-3.5 space-y-0.5"
+            >
+              <div
+                v-if="loadingNode[`${sessionForProfile(prof.id)!.sessionId}::${db.name}`]"
+                class="px-2 py-1 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center gap-1.5 text-[11px]"
+              >
+                <Loader2 class="w-3 h-3 animate-spin shrink-0" />
+                <span>Loading database objects…</span>
+              </div>
+
+              <template v-if="sessionForProfile(prof.id)!.capabilities.supportsSchemas">
+                <div
+                  v-for="sch in connStore.explorerCache[sessionForProfile(prof.id)!.sessionId]?.schemasByDb[db.name] ?? []"
+                  :key="sch.name"
+                >
+                  <div
+                    class="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800/70 cursor-pointer"
+                    @click="toggleSchema(sessionForProfile(prof.id)!, db.name, sch.name)"
+                  >
+                    <Loader2
+                      v-if="loadingNode[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}`]"
+                      class="w-3 h-3 animate-spin text-blue-500"
+                    />
+                    <component
+                      :is="expandedSchemas[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}`] ? ChevronDown : ChevronRight"
+                      v-else
+                      class="w-3 h-3 text-slate-400"
+                    />
+                    <Layers class="w-3.5 h-3.5 text-indigo-400" />
+                    <span class="truncate">{{ sch.name }}</span>
+                  </div>
+
+                  <div
+                    v-if="loadingNode[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}`]"
+                    class="pl-5 py-1 text-[11px] text-blue-500 flex items-center gap-1.5"
+                  >
+                    <Loader2 class="w-3 h-3 animate-spin shrink-0" />
+                    <span>Loading schema objects…</span>
+                  </div>
+
+                  <!-- Schema Object Categories -->
+                  <div
+                    v-if="expandedSchemas[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}`] && getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)"
+                    class="pl-3.5 space-y-0.5"
+                  >
+                    <template
+                      v-for="cat in [
+                        { key: 'tables', label: 'Tables', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)!.tables, ownerMatched(prof, db.name)) },
+                        { key: 'views', label: 'Views', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)!.views, ownerMatched(prof, db.name)) },
+                        { key: 'functions', label: 'Functions', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)!.functions, ownerMatched(prof, db.name)) },
+                        { key: 'procedures', label: 'Procedures', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)!.procedures, ownerMatched(prof, db.name)) },
+                        { key: 'triggers', label: 'Triggers', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)!.triggers, ownerMatched(prof, db.name)) },
+                        { key: 'sequences', label: 'Sequences', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, sch.name)!.sequences, ownerMatched(prof, db.name)) },
+                      ]"
+                      :key="cat.key"
+                    >
+                      <div v-if="cat.items.length > 0 || cat.key === 'tables'">
+                        <div
+                          class="flex items-center justify-between px-2 py-0.5 rounded hover:bg-slate-200/60 dark:hover:bg-slate-800/60 cursor-pointer text-[11px] text-slate-500"
+                          @click="expandedCategories[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}::${cat.key}`] = !expandedCategories[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}::${cat.key}`]"
+                        >
+                          <span class="flex items-center gap-1">
+                            <Folder class="w-3 h-3" />
+                            {{ cat.label }}
+                          </span>
+                          <span class="text-[10px]">{{ cat.items.length }}</span>
+                        </div>
+                        <div
+                          v-if="expandedCategories[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${sch.name}::${cat.key}`]"
+                          class="pl-3 space-y-0.5"
+                        >
+                          <div
+                            v-for="obj in cat.items"
+                            :key="obj.name"
+                            class="group/obj flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+                            @click="cat.key === 'tables' || cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : generateTableDdl(sessionForProfile(prof.id)!, obj)"
+                          >
+                            <div class="flex items-center gap-1.5 min-w-0">
+                              <Table2 v-if="cat.key === 'tables'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                              <Eye v-else-if="cat.key === 'views'" class="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                              <Zap v-else-if="cat.key === 'triggers'" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <Code2 v-else class="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              <span class="truncate">{{ obj.name }}</span>
+                            </div>
+                            <div
+                              class="hidden group-hover/obj:flex items-center gap-0.5 shrink-0"
+                              @click.stop
+                            >
+                              <button
+                                v-if="cat.key === 'tables' || cat.key === 'views'"
+                                type="button"
+                                title="Browse Data"
+                                class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                                @click="openTableData(sessionForProfile(prof.id)!, obj)"
+                              >
+                                <Play class="w-3 h-3" />
+                              </button>
+                              <button
+                                v-if="cat.key === 'tables'"
+                                type="button"
+                                title="Alter / Design Table"
+                                class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                                @click="workspaceStore.openTableDesignerTab(sessionForProfile(prof.id)!.sessionId, { tableRef: { database: obj.database, schema: obj.schema, table: obj.name } })"
+                              >
+                                <Wrench class="w-3 h-3 text-amber-500" />
+                              </button>
+                              <button
+                                v-if="cat.key === 'tables' || cat.key === 'views'"
+                                type="button"
+                                title="Inspect Structure"
+                                class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                                @click="openTableStructure(sessionForProfile(prof.id)!, obj)"
+                              >
+                                <Layers class="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Inspect SQL Definition"
+                                class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                                @click="generateTableDdl(sessionForProfile(prof.id)!, obj)"
+                              >
+                                <FileCode2 class="w-3 h-3" />
+                              </button>
+                              <button
+                                v-if="cat.key === 'tables' || cat.key === 'views'"
+                                type="button"
+                                title="Drop Object"
+                                class="p-0.5 rounded hover:bg-rose-500/20 text-rose-500"
+                                @click="confirmDropObject = { session: sessionForProfile(prof.id)!, kind: obj.kind, name: obj.name, database: obj.database, schema: obj.schema }"
+                              >
+                                <Trash2 class="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </template>
+
+              <!-- MySQL / MariaDB / SQLite Direct Categories under DB -->
+              <template v-else-if="getObjects(sessionForProfile(prof.id)!.sessionId, db.name, db.name)">
+                <template
+                  v-for="cat in [
+                    { key: 'tables', label: 'Tables', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, db.name)!.tables, ownerMatched(prof, db.name)) },
+                    { key: 'views', label: 'Views', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, db.name)!.views, ownerMatched(prof, db.name)) },
+                    { key: 'functions', label: 'Functions', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, db.name)!.functions, ownerMatched(prof, db.name)) },
+                    { key: 'procedures', label: 'Procedures', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, db.name)!.procedures, ownerMatched(prof, db.name)) },
+                    { key: 'triggers', label: 'Triggers', items: filterItems(getObjects(sessionForProfile(prof.id)!.sessionId, db.name, db.name)!.triggers, ownerMatched(prof, db.name)) },
+                  ]"
+                  :key="cat.key"
+                >
+                  <div v-if="cat.items.length > 0 || cat.key === 'tables'">
+                    <div
+                      class="flex items-center justify-between px-2 py-0.5 rounded hover:bg-slate-200/60 dark:hover:bg-slate-800/60 cursor-pointer text-[11px] text-slate-500"
+                      @click="expandedCategories[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${cat.key}`] = !expandedCategories[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${cat.key}`]"
+                    >
+                      <span class="flex items-center gap-1">
+                        <Folder class="w-3 h-3" />
+                        {{ cat.label }}
+                      </span>
+                      <span class="text-[10px]">{{ cat.items.length }}</span>
+                    </div>
+                    <div
+                      v-if="expandedCategories[`${sessionForProfile(prof.id)!.sessionId}::${db.name}::${cat.key}`]"
+                      class="pl-3 space-y-0.5"
+                    >
+                      <div
+                        v-for="obj in cat.items"
+                        :key="obj.name"
+                        class="group/obj flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+                        @click="cat.key === 'tables' || cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : copyQualifiedName(sessionForProfile(prof.id)!, obj)"
+                      >
+                        <div class="flex items-center gap-1.5 min-w-0">
+                          <Table2 v-if="cat.key === 'tables'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                          <Eye v-else-if="cat.key === 'views'" class="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                          <Zap v-else-if="cat.key === 'triggers'" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <Code2 v-else class="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span class="truncate">{{ obj.name }}</span>
+                        </div>
+                        <div
+                          v-if="cat.key === 'tables' || cat.key === 'views'"
+                          class="hidden group-hover/obj:flex items-center gap-0.5 shrink-0"
+                          @click.stop
+                        >
+                          <button
+                            type="button"
+                            title="Browse Data"
+                            class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                            @click="openTableData(sessionForProfile(prof.id)!, obj)"
+                          >
+                            <Play class="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Inspect Structure"
+                            class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                            @click="openTableStructure(sessionForProfile(prof.id)!, obj)"
+                          >
+                            <Layers class="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Generate CREATE SQL"
+                            class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                            @click="generateTableDdl(sessionForProfile(prof.id)!, obj)"
+                          >
+                            <FileCode2 class="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </template>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Delete Profile Confirmation Modal -->
+    <div
+      v-if="confirmDeleteProfile"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4"
+    >
+      <div class="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 p-5 space-y-4 shadow-xl text-xs">
+        <h3 class="text-sm font-semibold text-rose-500">Delete Connection Profile?</h3>
+        <p class="text-slate-600 dark:text-slate-300">
+          Are you sure you want to delete <strong>{{ confirmDeleteProfile.name }}</strong>?
+        </p>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="deleteVaultSecrets" type="checkbox" class="rounded" />
+          <span>Also remove saved passwords/keys from OS Credential Vault</span>
+        </label>
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+            @click="confirmDeleteProfile = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+            @click="confirmDeleteNow"
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Create Database Modal -->
+    <div
+      v-if="createDbModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4"
+    >
+      <div class="w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 p-5 space-y-3 shadow-xl text-xs">
+        <h3 class="text-sm font-semibold">Create New Database</h3>
+        <div>
+          <label class="block mb-1">Database Name</label>
+          <input
+            v-model="createDbModal.name"
+            type="text"
+            placeholder="my_app_db"
+            class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono"
+            @keyup.enter="submitCreateDatabase"
+          />
+        </div>
+        <div>
+          <label class="block mb-1">Charset / Encoding</label>
+          <input
+            v-model="createDbModal.charset"
+            type="text"
+            class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono"
+          />
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700" @click="createDbModal = null">
+            Cancel
+          </button>
+          <button
+            type="button"
+            :disabled="creatingDb"
+            class="px-3.5 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold inline-flex items-center gap-1.5"
+            @click="submitCreateDatabase"
+          >
+            <Loader2 v-if="creatingDb" class="w-3.5 h-3.5 animate-spin" />
+            <span>Create</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Drop Object Confirmation Modal -->
+    <div
+      v-if="confirmDropObject"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+    >
+      <div class="w-full max-w-md rounded-xl border border-rose-500/40 bg-white dark:bg-surface-900 p-5 space-y-3 shadow-xl text-xs">
+        <h3 class="text-sm font-semibold text-rose-500">
+          Drop {{ confirmDropObject.kind.toUpperCase() }} '{{ confirmDropObject.name }}'?
+        </h3>
+        <p class="text-slate-500">
+          This operation permanently removes <strong>{{ confirmDropObject.name }}</strong> and its data from
+          <code>{{ confirmDropObject.database ?? 'database' }}</code>.
+        </p>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700" @click="confirmDropObject = null">
+            Cancel
+          </button>
+          <button
+            type="button"
+            :disabled="droppingObject"
+            class="px-3.5 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold inline-flex items-center gap-1.5"
+            @click="submitDropObject"
+          >
+            <Loader2 v-if="droppingObject" class="w-3.5 h-3.5 animate-spin" />
+            <span>Drop Permanently</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </aside>
+</template>

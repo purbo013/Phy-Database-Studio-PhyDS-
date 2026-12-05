@@ -1,0 +1,919 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue';
+import { pickLocalPathDialog } from '@/services/platform';
+import {
+  CheckCircle2,
+  Copy,
+  Database,
+  FolderOpen,
+  KeyRound,
+  Loader2,
+  ShieldAlert,
+  Terminal,
+  X,
+} from 'lucide-vue-next';
+import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
+import { backendApi, normalizeAppError } from '@/services/api';
+import { useActivityStore } from '@/stores/activityStore';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { useToastStore } from '@/stores/toastStore';
+import type {
+  ConnectionInput,
+  ConnectionProfile,
+  DatabaseEngine,
+  StructuredAppError,
+} from '@/types/database';
+
+const props = defineProps<{
+  open: boolean;
+  editingProfile?: ConnectionProfile | null;
+}>();
+
+const emit = defineEmits<{
+  (e: 'close'): void;
+  (e: 'connected'): void;
+}>();
+
+const activityStore = useActivityStore();
+const connStore = useConnectionStore();
+const toasts = useToastStore();
+
+const activeTab = ref<'general' | 'ssh' | 'ssl' | 'safety'>('general');
+const testingDb = ref(false);
+const testingSsh = ref(false);
+const savingOnly = ref(false);
+const savingConnect = ref(false);
+const isModalBusy = computed(
+  () => testingDb.value || testingSsh.value || savingOnly.value || savingConnect.value,
+);
+const busyMessage = computed(() => {
+  if (testingSsh.value) {
+    return `Testing SSH Tunnel to ${form.ssh.host || 'server'}:${form.ssh.port || 22}…`;
+  }
+  if (testingDb.value) {
+    return form.engine === 'sqlite'
+      ? 'Verifying SQLite database file…'
+      : `Testing ${form.engine.toUpperCase()} connection to ${form.host}:${form.port}${form.ssh.enabled ? ' (via SSH Tunnel)' : ''}…`;
+  }
+  if (savingConnect.value) {
+    return `Saving profile & opening live session to ${form.engine === 'sqlite' ? (form.filePath || 'SQLite') : `${form.host}:${form.port}`}…`;
+  }
+  if (savingOnly.value) {
+    return 'Saving connection profile & storing credentials in OS Vault…';
+  }
+  return '';
+});
+
+const testSuccessMsg = ref<string | null>(null);
+const testError = ref<StructuredAppError | null>(null);
+
+const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'];
+
+function defaultDraft(): ConnectionInput {
+  return {
+    id: null,
+    name: '',
+    groupId: connStore.groups[0]?.id ?? null,
+    color: '#3b82f6',
+    isFavorite: false,
+    engine: 'mysql',
+    host: '127.0.0.1',
+    port: 3306,
+    username: 'root',
+    dbPassword: '',
+    clearDbPassword: false,
+    defaultDatabase: '',
+    filePath: '',
+    createIfMissing: true,
+    sslMode: 'prefer',
+    sslCaCertPath: '',
+    charset: 'utf8mb4',
+    connectTimeoutSecs: 15,
+    queryTimeoutSecs: 30,
+    readOnly: false,
+    confirmDestructive: true,
+    ssh: {
+      enabled: false,
+      host: '',
+      port: 22,
+      username: 'ubuntu',
+      authMethod: 'password',
+      privateKeyPath: '',
+      strictHostKeyChecking: true,
+      jumpHost: '',
+      jumpPort: 22,
+      jumpUsername: '',
+      jumpAuthMethod: 'password',
+      jumpPrivateKeyPath: '',
+      keepaliveSecs: 30,
+    },
+    sshPassword: '',
+    sshPassphrase: '',
+    jumpSecret: '',
+    options: {},
+  };
+}
+
+const form = reactive<ConnectionInput>(defaultDraft());
+const showJumpHost = ref(false);
+
+watch(
+  () => [props.open, props.editingProfile] as const,
+  ([isOpen, prof]) => {
+    if (!isOpen) return;
+    testSuccessMsg.value = null;
+    testError.value = null;
+    activeTab.value = 'general';
+
+    if (prof) {
+      Object.assign(form, {
+        id: prof.id,
+        name: prof.name,
+        groupId: prof.groupId ?? null,
+        color: prof.color,
+        isFavorite: prof.isFavorite,
+        engine: prof.engine,
+        host: prof.host,
+        port: prof.port,
+        username: prof.username,
+        dbPassword: '',
+        clearDbPassword: false,
+        defaultDatabase: prof.defaultDatabase ?? '',
+        filePath: prof.filePath ?? '',
+        createIfMissing: prof.createIfMissing,
+        sslMode: prof.sslMode,
+        sslCaCertPath: prof.sslCaCertPath ?? '',
+        charset: prof.charset ?? '',
+        connectTimeoutSecs: prof.connectTimeoutSecs,
+        queryTimeoutSecs: prof.queryTimeoutSecs,
+        readOnly: prof.readOnly,
+        confirmDestructive: prof.confirmDestructive,
+        ssh: { ...prof.ssh },
+        sshPassword: '',
+        sshPassphrase: '',
+        jumpSecret: '',
+        options: { ...prof.options },
+      });
+      showJumpHost.value = Boolean(prof.ssh.jumpHost);
+    } else {
+      Object.assign(form, defaultDraft());
+      showJumpHost.value = false;
+    }
+  },
+  { immediate: true },
+);
+
+function onEngineChange(engine: DatabaseEngine) {
+  form.engine = engine;
+  if (engine === 'mysql' || engine === 'mariadb') {
+    form.port = 3306;
+    if (!form.username) form.username = 'root';
+    if (!form.charset) form.charset = 'utf8mb4';
+  } else if (engine === 'postgres') {
+    form.port = 5432;
+    if (!form.username || form.username === 'root') form.username = 'postgres';
+  } else if (engine === 'cockroachdb') {
+    form.port = 26257;
+    if (!form.username || form.username === 'root') form.username = 'root';
+    if (!form.defaultDatabase) form.defaultDatabase = 'defaultdb';
+  } else if (engine === 'mssql') {
+    form.port = 1433;
+    if (!form.username || form.username === 'root') form.username = 'sa';
+  } else if (engine === 'sqlite') {
+    form.port = 0;
+    form.ssh.enabled = false;
+  }
+}
+
+const isSqlite = computed(() => form.engine === 'sqlite');
+
+const ENGINE_LABELS: Record<DatabaseEngine, string> = {
+  mysql: 'MySQL',
+  mariadb: 'MariaDB',
+  postgres: 'PostgreSQL',
+  sqlite: 'SQLite',
+  mssql: 'SQL Server',
+  cockroachdb: 'CockroachDB',
+};
+
+async function browseSqliteFile() {
+  const selected = await pickLocalPathDialog({
+    title: 'Select SQLite Database File',
+    extensions: ['sqlite', 'sqlite3', 'db'],
+    placeholder: 'C:\\Users\\Public\\sample.sqlite',
+  });
+  if (selected) {
+    form.filePath = selected;
+    if (!form.name.trim()) {
+      const base = selected.split(/[\\/]/).pop() ?? 'SQLite DB';
+      form.name = base;
+    }
+  }
+}
+
+async function browsePrivateKey(isJump = false) {
+  const selected = await pickLocalPathDialog({
+    title: 'Select OpenSSH Private Key',
+    placeholder: 'C:\\Users\\you\\.ssh\\id_ed25519',
+  });
+  if (selected) {
+    if (isJump) {
+      form.ssh.jumpPrivateKeyPath = selected;
+    } else {
+      form.ssh.privateKeyPath = selected;
+    }
+  }
+}
+
+async function browseCaCert() {
+  const selected = await pickLocalPathDialog({
+    title: 'Select Root CA Certificate',
+    extensions: ['pem', 'crt', 'cer'],
+    placeholder: 'C:\\certs\\ca.pem',
+  });
+  if (selected) {
+    form.sslCaCertPath = selected;
+  }
+}
+
+function buildPayload(): ConnectionInput {
+  return {
+    ...form,
+    name: form.name.trim() || `${form.engine.toUpperCase()} Connection`,
+    ssh: {
+      ...form.ssh,
+      jumpHost: showJumpHost.value ? form.ssh.jumpHost : null,
+    },
+  };
+}
+
+async function handleTestSsh() {
+  testingSsh.value = true;
+  testSuccessMsg.value = null;
+  testError.value = null;
+  try {
+    const res = await backendApi.testSshConfig(buildPayload());
+    testSuccessMsg.value = `SSH Tunnel verified: ${res.endpoint} (${res.latencyMs} ms) — Key: ${res.fingerprint}`;
+  } catch (e) {
+    testError.value = normalizeAppError(e);
+  } finally {
+    testingSsh.value = false;
+  }
+}
+
+async function handleTestConnection() {
+  testingDb.value = true;
+  testSuccessMsg.value = null;
+  testError.value = null;
+  try {
+    const info = await backendApi.testConnectionConfig(buildPayload());
+    testSuccessMsg.value = `Connected successfully to ${info.version} in ${info.latencyMs} ms${
+      info.viaSshTunnel ? ' (via SSH Tunnel)' : ''
+    }`;
+  } catch (e) {
+    testError.value = normalizeAppError(e);
+  } finally {
+    testingDb.value = false;
+  }
+}
+
+async function handleSaveOnly() {
+  savingOnly.value = true;
+  testError.value = null;
+  try {
+    await connStore.saveProfile(buildPayload());
+    toasts.push({ kind: 'success', title: 'Connection profile saved' });
+    emit('close');
+  } catch (e) {
+    testError.value = normalizeAppError(e);
+  } finally {
+    savingOnly.value = false;
+  }
+}
+
+async function handleSaveAndConnect() {
+  savingConnect.value = true;
+  testError.value = null;
+  try {
+    const saved = await connStore.saveProfile(buildPayload());
+    const session = await connStore.connect(saved.id);
+    if (session) {
+      emit('connected');
+      emit('close');
+    }
+  } catch (e) {
+    testError.value = normalizeAppError(e);
+  } finally {
+    savingConnect.value = false;
+  }
+}
+
+function copyErrorDetail() {
+  if (!testError.value) return;
+  const text = `${testError.value.message}\n${testError.value.detail ?? ''}`.trim();
+  navigator.clipboard.writeText(text);
+  toasts.push({ kind: 'info', title: 'Error details copied to clipboard' });
+}
+</script>
+
+<template>
+  <div
+    v-if="open"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4"
+  >
+    <div
+      class="w-full max-w-2xl rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-surface-900 shadow-2xl flex flex-col max-h-[90vh]"
+    >
+      <!-- Header -->
+      <div class="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+        <div class="flex items-center gap-2.5">
+          <div
+            class="w-3.5 h-3.5 rounded-full"
+            :style="{ backgroundColor: form.color }"
+          />
+          <h2 class="text-base font-semibold">
+            {{ editingProfile ? 'Edit Connection Profile' : 'New Database Connection' }}
+          </h2>
+        </div>
+        <button
+          type="button"
+          class="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          @click="emit('close')"
+        >
+          <X class="w-4 h-4" />
+        </button>
+      </div>
+
+      <!-- Animated Progress Strip -->
+      <IndeterminateBar :active="isModalBusy" />
+
+      <!-- Engine selector bar -->
+      <div class="px-5 pt-4 pb-2 grid grid-cols-3 gap-2">
+        <button
+          v-for="eng in (['mysql', 'mariadb', 'postgres', 'sqlite', 'mssql', 'cockroachdb'] as DatabaseEngine[])"
+          :key="eng"
+          type="button"
+          class="flex items-center justify-center gap-2 py-2 px-3 rounded-lg border text-xs font-semibold uppercase tracking-wide transition"
+          :class="
+            form.engine === eng
+              ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+              : 'border-slate-200 dark:border-slate-700/70 hover:bg-slate-100 dark:hover:bg-slate-800/60 text-slate-600 dark:text-slate-300'
+          "
+          @click="onEngineChange(eng)"
+        >
+          <Database class="w-3.5 h-3.5" />
+          <span>{{ ENGINE_LABELS[eng] }}</span>
+        </button>
+      </div>
+
+      <!-- Sub-tabs -->
+      <div class="px-5 flex gap-4 border-b border-slate-200 dark:border-slate-800 text-xs font-medium mt-1">
+        <button
+          type="button"
+          class="py-2.5 border-b-2 transition"
+          :class="activeTab === 'general' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+          @click="activeTab = 'general'"
+        >
+          General
+        </button>
+        <button
+          v-if="!isSqlite"
+          type="button"
+          class="py-2.5 border-b-2 transition flex items-center gap-1.5"
+          :class="activeTab === 'ssh' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+          @click="activeTab = 'ssh'"
+        >
+          <Terminal class="w-3.5 h-3.5" />
+          SSH Tunnel
+          <span
+            v-if="form.ssh.enabled"
+            class="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/20 text-emerald-500"
+          >ON</span>
+        </button>
+        <button
+          v-if="!isSqlite"
+          type="button"
+          class="py-2.5 border-b-2 transition"
+          :class="activeTab === 'ssl' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+          @click="activeTab = 'ssl'"
+        >
+          SSL / TLS
+        </button>
+        <button
+          type="button"
+          class="py-2.5 border-b-2 transition"
+          :class="activeTab === 'safety' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+          @click="activeTab = 'safety'"
+        >
+          Timeouts & Safety
+        </button>
+      </div>
+
+      <!-- Body -->
+      <div class="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+        <!-- GENERAL TAB -->
+        <template v-if="activeTab === 'general'">
+          <div class="grid grid-cols-12 gap-3">
+            <div class="col-span-7">
+              <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Connection Name</label>
+              <input
+                v-model="form.name"
+                type="text"
+                placeholder="e.g. Prod Analytics Replica"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+            <div class="col-span-5">
+              <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Folder / Group</label>
+              <select
+                v-model="form.groupId"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 focus:outline-none focus:border-blue-500"
+              >
+                <option :value="null">Ungrouped</option>
+                <option v-for="g in connStore.groups" :key="g.id" :value="g.id">
+                  {{ g.name }}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="text-slate-500">Badge Color:</span>
+              <button
+                v-for="c in COLORS"
+                :key="c"
+                type="button"
+                class="w-5 h-5 rounded-full transition-transform"
+                :class="form.color === c ? 'ring-2 ring-offset-2 ring-blue-500 dark:ring-offset-surface-900 scale-110' : ''"
+                :style="{ backgroundColor: c }"
+                @click="form.color = c"
+              />
+            </div>
+            <label class="inline-flex items-center gap-2 cursor-pointer">
+              <input v-model="form.isFavorite" type="checkbox" class="rounded border-slate-600" />
+              <span>Pin to Favorites</span>
+            </label>
+          </div>
+
+          <!-- SQLite File Picker -->
+          <template v-if="isSqlite">
+            <div>
+              <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">SQLite Database File Path</label>
+              <div class="flex gap-2">
+                <input
+                  v-model="form.filePath"
+                  type="text"
+                  placeholder="C:\path\to\database.sqlite"
+                  class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5"
+                  @click="browseSqliteFile"
+                >
+                  <FolderOpen class="w-3.5 h-3.5" />
+                  Browse
+                </button>
+              </div>
+            </div>
+            <label class="inline-flex items-center gap-2 cursor-pointer">
+              <input v-model="form.createIfMissing" type="checkbox" class="rounded" />
+              <span>Create SQLite file automatically if it does not exist yet</span>
+            </label>
+          </template>
+
+          <!-- Network DB Fields -->
+          <template v-else>
+            <div class="grid grid-cols-12 gap-3">
+              <div class="col-span-9">
+                <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Host / IP Address</label>
+                <input
+                  v-model="form.host"
+                  type="text"
+                  placeholder="127.0.0.1 or db.example.internal"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div class="col-span-3">
+                <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Port</label>
+                <input
+                  v-model.number="form.port"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Username</label>
+                <input
+                  v-model="form.username"
+                  type="text"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">
+                  Password
+                  <span
+                    v-if="editingProfile?.hasDbPassword && !form.clearDbPassword"
+                    class="ml-1 text-[10px] text-emerald-500 font-normal"
+                  >(Stored in OS Vault)</span>
+                </label>
+                <div class="relative">
+                  <input
+                    v-model="form.dbPassword"
+                    type="password"
+                    :placeholder="editingProfile?.hasDbPassword ? '•••••••• (unchanged)' : 'Stored securely in OS Keychain'"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Default Database (Optional)</label>
+                <input
+                  v-model="form.defaultDatabase"
+                  type="text"
+                  placeholder="Leave blank to list all databases"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div v-if="form.engine === 'mysql' || form.engine === 'mariadb'">
+                <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">Charset</label>
+                <input
+                  v-model="form.charset"
+                  type="text"
+                  placeholder="utf8mb4"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+          </template>
+        </template>
+
+        <!-- SSH TUNNEL TAB -->
+        <template v-else-if="activeTab === 'ssh'">
+          <label class="flex items-center justify-between p-3 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-surface-850 cursor-pointer">
+            <div>
+              <div class="font-semibold">Connect via SSH Tunnel</div>
+              <div class="text-[11px] text-slate-500">
+                Forwards a local loopback port securely over SSH to target database host:port
+              </div>
+            </div>
+            <input v-model="form.ssh.enabled" type="checkbox" class="w-4 h-4 rounded" />
+          </label>
+
+          <div v-if="form.ssh.enabled" class="space-y-3 pt-1">
+            <div class="grid grid-cols-12 gap-3">
+              <div class="col-span-9">
+                <label class="block font-medium mb-1">SSH Host</label>
+                <input
+                  v-model="form.ssh.host"
+                  type="text"
+                  placeholder="bastion.example.com"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                />
+              </div>
+              <div class="col-span-3">
+                <label class="block font-medium mb-1">SSH Port</label>
+                <input
+                  v-model.number="form.ssh.port"
+                  type="number"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block font-medium mb-1">SSH Username</label>
+                <input
+                  v-model="form.ssh.username"
+                  type="text"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label class="block font-medium mb-1">Authentication Method</label>
+                <select
+                  v-model="form.ssh.authMethod"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                >
+                  <option value="password">Password</option>
+                  <option value="private_key">Private Key (OpenSSH / PEM)</option>
+                </select>
+              </div>
+            </div>
+
+            <div v-if="form.ssh.authMethod === 'password'">
+              <label class="block font-medium mb-1">
+                SSH Password
+                <span v-if="editingProfile?.hasSshPassword" class="text-[10px] text-emerald-500">(Stored in OS Vault)</span>
+              </label>
+              <input
+                v-model="form.sshPassword"
+                type="password"
+                :placeholder="editingProfile?.hasSshPassword ? '•••••••• (unchanged)' : 'Enter SSH password'"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+              />
+            </div>
+
+            <div v-else class="space-y-3">
+              <div>
+                <label class="block font-medium mb-1">Private Key File</label>
+                <div class="flex gap-2">
+                  <input
+                    v-model="form.ssh.privateKeyPath"
+                    type="text"
+                    placeholder="C:\Users\you\.ssh\id_ed25519"
+                    class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                  <button
+                    type="button"
+                    class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+                    @click="browsePrivateKey(false)"
+                  >
+                    <KeyRound class="w-3.5 h-3.5" />
+                    Browse
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label class="block font-medium mb-1">Key Passphrase (Optional)</label>
+                <input
+                  v-model="form.sshPassphrase"
+                  type="password"
+                  :placeholder="editingProfile?.hasSshPassphrase ? '•••••••• (unchanged)' : 'Passphrase if key is encrypted'"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between pt-1">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="form.ssh.strictHostKeyChecking" type="checkbox" class="rounded" />
+                <span>Verify SSH Host Key against <code>known_hosts</code> (Recommended)</span>
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer text-blue-500">
+                <input v-model="showJumpHost" type="checkbox" class="rounded" />
+                <span>Use Jump Host / Bastion</span>
+              </label>
+            </div>
+
+            <div
+              v-if="showJumpHost"
+              class="p-3 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 dark:bg-surface-850/60 space-y-2.5"
+            >
+              <div class="font-semibold text-[11px] uppercase tracking-wider text-slate-400">Jump Host / Bastion</div>
+              <div class="grid grid-cols-12 gap-2">
+                <input
+                  v-model="form.ssh.jumpHost"
+                  type="text"
+                  placeholder="jump.example.com"
+                  class="col-span-6 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2.5 py-1.5 font-mono"
+                />
+                <input
+                  v-model.number="form.ssh.jumpPort"
+                  type="number"
+                  placeholder="22"
+                  class="col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2.5 py-1.5 font-mono"
+                />
+                <input
+                  v-model="form.ssh.jumpUsername"
+                  type="text"
+                  placeholder="jump user"
+                  class="col-span-4 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2.5 py-1.5 font-mono"
+                />
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <select
+                  v-model="form.ssh.jumpAuthMethod"
+                  class="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2.5 py-1.5"
+                >
+                  <option value="password">Jump Password</option>
+                  <option value="private_key">Jump Private Key</option>
+                </select>
+                <input
+                  v-model="form.jumpSecret"
+                  type="password"
+                  placeholder="Jump password or key passphrase"
+                  class="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2.5 py-1.5"
+                />
+              </div>
+              <div v-if="form.ssh.jumpAuthMethod === 'private_key'" class="flex gap-2">
+                <input
+                  v-model="form.ssh.jumpPrivateKeyPath"
+                  type="text"
+                  placeholder="Jump host private key path"
+                  class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2.5 py-1.5 font-mono"
+                />
+                <button
+                  type="button"
+                  class="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                  @click="browsePrivateKey(true)"
+                >
+                  Browse
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                :disabled="testingSsh"
+                class="px-3 py-1.5 rounded-lg border border-blue-500/50 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 inline-flex items-center gap-1.5 font-medium"
+                @click="handleTestSsh"
+              >
+                <Loader2 v-if="testingSsh" class="w-3.5 h-3.5 animate-spin" />
+                <Terminal v-else class="w-3.5 h-3.5" />
+                Test SSH Tunnel Only
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- SSL / TLS TAB -->
+        <template v-else-if="activeTab === 'ssl'">
+          <div>
+            <label class="block font-medium mb-1">SSL / TLS Mode</label>
+            <select
+              v-model="form.sslMode"
+              class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+            >
+              <option value="prefer">Prefer (Use TLS if server supports it)</option>
+              <option value="require">Require (Encrypt connection)</option>
+              <option value="verify_ca">Verify CA Certificate</option>
+              <option value="disable">Disable</option>
+            </select>
+          </div>
+
+          <div>
+            <label class="block font-medium mb-1">CA Certificate File (Optional)</label>
+            <div class="flex gap-2">
+              <input
+                v-model="form.sslCaCertPath"
+                type="text"
+                placeholder="Path to root CA .pem / .crt"
+                class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+              />
+              <button
+                type="button"
+                class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                @click="browseCaCert"
+              >
+                Browse
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- SAFETY & TIMEOUTS TAB -->
+        <template v-else-if="activeTab === 'safety'">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block font-medium mb-1">Connection Timeout (seconds)</label>
+              <input
+                v-model.number="form.connectTimeoutSecs"
+                type="number"
+                min="3"
+                max="300"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+              />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">Query Timeout (seconds)</label>
+              <input
+                v-model.number="form.queryTimeoutSecs"
+                type="number"
+                min="1"
+                max="3600"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+              />
+            </div>
+          </div>
+
+          <label class="flex items-start gap-3 p-3 rounded-lg border border-slate-200 dark:border-slate-700/80 cursor-pointer">
+            <input v-model="form.confirmDestructive" type="checkbox" class="mt-0.5 rounded" />
+            <div>
+              <div class="font-semibold">Confirm High-Risk SQL Statements (Recommended)</div>
+              <div class="text-slate-500 text-[11px]">
+                Prompts before running <code>DROP</code>, <code>TRUNCATE</code>, or <code>DELETE</code>/<code>UPDATE</code> without a <code>WHERE</code> clause.
+              </div>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-3 p-3 rounded-lg border border-amber-500/30 bg-amber-500/5 cursor-pointer">
+            <input v-model="form.readOnly" type="checkbox" class="mt-0.5 rounded" />
+            <div>
+              <div class="font-semibold text-amber-600 dark:text-amber-400">Read-Only Mode</div>
+              <div class="text-slate-500 text-[11px]">
+                Blocks all mutating SQL (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>ALTER</code>, <code>DROP</code>) and inline grid edits at the Rust engine level.
+              </div>
+            </div>
+          </label>
+        </template>
+
+        <!-- Live In-Progress Banner -->
+        <div
+          v-if="isModalBusy"
+          class="p-3 rounded-lg border border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-300 flex items-center justify-between gap-2 animate-pulse"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <Loader2 class="w-4 h-4 animate-spin text-blue-500 shrink-0" />
+            <span class="font-medium truncate">{{ busyMessage }}</span>
+          </div>
+          <span
+            v-if="activityStore.primaryElapsedLabel"
+            class="font-mono text-[11px] px-2 py-0.5 rounded bg-blue-500/15 shrink-0"
+          >
+            {{ activityStore.primaryElapsedLabel }}
+          </span>
+        </div>
+
+        <!-- Test Result Banner -->
+        <div
+          v-if="testSuccessMsg"
+          class="p-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 flex items-center gap-2"
+        >
+          <CheckCircle2 class="w-4 h-4 shrink-0" />
+          <span>{{ testSuccessMsg }}</span>
+        </div>
+
+        <div
+          v-if="testError"
+          class="p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 space-y-1.5"
+        >
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-center gap-1.5 font-semibold">
+              <ShieldAlert class="w-4 h-4 shrink-0" />
+              <span>{{ testError.message }}</span>
+            </div>
+            <button
+              type="button"
+              class="px-2 py-0.5 rounded border border-rose-500/40 text-[11px] inline-flex items-center gap-1 hover:bg-rose-500/20"
+              @click="copyErrorDetail"
+            >
+              <Copy class="w-3 h-3" />
+              Copy
+            </button>
+          </div>
+          <div v-if="testError.detail && testError.detail !== testError.message" class="font-mono text-[11px] opacity-85 break-all">
+            {{ testError.detail }}
+          </div>
+          <div v-if="testError.suggestion" class="text-[11px] text-amber-600 dark:text-amber-300">
+            Suggestion: {{ testError.suggestion }}
+          </div>
+        </div>
+      </div>
+
+      <!-- Footer -->
+      <div class="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          :disabled="isModalBusy"
+          class="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-55 text-xs font-medium inline-flex items-center gap-1.5"
+          @click="handleTestConnection"
+        >
+          <Loader2 v-if="testingDb" class="w-3.5 h-3.5 animate-spin text-blue-500" />
+          <span>{{ testingDb ? 'Testing Connection…' : 'Test Connection' }}</span>
+        </button>
+
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            :disabled="isModalBusy"
+            class="px-3.5 py-2 rounded-lg text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            @click="emit('close')"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            :disabled="isModalBusy"
+            class="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-55 text-xs font-medium inline-flex items-center gap-1.5"
+            @click="handleSaveOnly"
+          >
+            <Loader2 v-if="savingOnly" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ savingOnly ? 'Saving…' : 'Save' }}</span>
+          </button>
+          <button
+            type="button"
+            :disabled="isModalBusy"
+            class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-65 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+            @click="handleSaveAndConnect"
+          >
+            <Loader2 v-if="savingConnect" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ savingConnect ? 'Connecting…' : 'Save & Connect' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

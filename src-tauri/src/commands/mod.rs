@@ -1,0 +1,1824 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tauri::State;
+use uuid::Uuid;
+
+use crate::admin::{
+    build_erd_diagram, collect_server_monitor, inspect_object_ddl as inspect_ddl_impl,
+    kill_server_process as kill_proc_impl, list_database_users, list_user_grants,
+};
+use crate::backup::{detect_native_tools, run_backup, run_restore};
+use crate::compare::{
+    execute_synchronization_script, run_data_compare as run_data_cmp_impl,
+    run_schema_compare as run_schema_cmp_impl,
+};
+use crate::connection::SessionManager;
+use crate::ddl::{
+    generate_alter_table_ddl as gen_alter_ddl, generate_create_table_ddl as gen_create_ddl,
+    generate_create_user_sql as gen_create_user, generate_drop_user_sql as gen_drop_user,
+    generate_privilege_sql as gen_priv_sql,
+};
+use crate::error::{AppError, AppResult, ErrorCategory};
+use crate::import_export::{
+    execute_data_import as exec_import_impl, execute_rich_export as exec_export_impl,
+    preview_import_source,
+};
+use crate::models::{
+    ActiveSessionInfo, AlterTableSpec, AppSettings, BackupRequest, BackupResult, ColumnMeta,
+    CompareProfile, ConnectionGroup, ConnectionInput, ConnectionProfile, ConstraintInfo,
+    CreateTableSpec, CrudBatchRequest, DataCompareRequest, DataCompareResult, DataPage,
+    DataPreviewRequest, DatabaseEngine, DatabaseItem, DbUserInfo, ErdDiagramData, ExportScope,
+    FilterGroup, ForeignKeyRelation, ImportColumnMapping, ImportExecuteRequest,
+    ImportExecutionReport, ImportMappingTemplate, ImportPreviewRequest, ImportPreviewResponse,
+    IndexInfo, LogEntry, NativeToolStatus, PrivilegeChangeSpec, QueryExecutionResponse,
+    QueryHistoryEntry, QueryOptions, RestoreRequest, RestoreResult, RichExportRequest,
+    RichExportResult, RiskAnalysis, RiskLevel, SavedQuery, SchemaCompareRequest,
+    SchemaCompareResult, SchemaExportOptions, SchemaItem, SchemaObjects, ServerInfo,
+    ServerMonitorSnapshot, SqlSnippet, SyncExecutionRequest, SyncExecutionResult, TableRef,
+    TableStructure, UserAccountSpec, DataTransferRequest, DataTransferResult, TransferPreviewRequest,
+    TransferPreviewResult, WorkspaceSession,
+};
+use crate::query::{
+    analyze_sql_risk, build_where_clause, generate_crud_statements, json_value_to_sql_literal,
+    quote_ident, statement_at_offset, QueryCancelRegistry,
+};
+use crate::security::{validate_safe_file_path, CredentialVault};
+use crate::transfer::{execute_transfer, preview_transfer};
+use crate::ssh::SshTestResult;
+use crate::storage::LocalStore;
+
+pub struct AppState {
+    pub store: Arc<LocalStore>,
+    pub vault: CredentialVault,
+    pub sessions: Arc<SessionManager>,
+    pub cancel_registry: QueryCancelRegistry,
+}
+
+impl AppState {
+    /// Registers a cancellable job and runs a cross-engine data transfer.
+    pub async fn run_data_transfer(
+        &self,
+        request: DataTransferRequest,
+    ) -> AppResult<DataTransferResult> {
+        let src = self.sessions.get_session(&request.source_session_id).await?;
+        let tgt = self.sessions.get_session(&request.target_session_id).await?;
+        let job_id = request
+            .job_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let token = self.cancel_registry.register(&job_id, &request.target_session_id);
+        let result = execute_transfer(&src, &tgt, &request, &job_id, token).await;
+        self.cancel_registry.remove(&job_id);
+        match &result {
+            Ok(r) => self.store.append_log(
+                if r.tables_failed == 0 { "INFO" } else { "WARN" },
+                "transfer",
+                Some(&tgt.profile.name),
+                &format!(
+                    "Transfer finished: {} table(s) ok, {} failed, {} row(s), cancelled={}",
+                    r.tables_succeeded, r.tables_failed, r.total_rows_transferred, r.cancelled
+                ),
+            ),
+            Err(e) => self.store.append_log("ERROR", "transfer", Some(&tgt.profile.name), &e.message),
+        }
+        result
+    }
+
+    pub async fn exec_sql_internal(
+        &self,
+        session_id: String,
+        query_id: Option<String>,
+        sql: String,
+        options: QueryOptions,
+    ) -> AppResult<QueryExecutionResponse> {
+        let session = self.sessions.get_session(&session_id).await?;
+        let risk = analyze_sql_risk(&sql, session.profile.read_only);
+
+        if risk.level == RiskLevel::BlockedReadOnly {
+            return Err(AppError::new(
+                ErrorCategory::ReadOnlyViolation,
+                risk.reasons
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Connection is Read-Only.".into()),
+            )
+            .with_engine(session.profile.engine.display_name()));
+        }
+
+        if risk.requires_confirmation
+            && session.profile.confirm_destructive
+            && !options.confirmed_destructive
+        {
+            return Err(AppError::new(
+                ErrorCategory::ValidationError,
+                format!(
+                    "Destructive SQL requires confirmation: {}",
+                    risk.reasons.join(" ")
+                ),
+            ));
+        }
+
+        let qid = query_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let cancel_token = self.cancel_registry.register(&qid, &session_id);
+        let mut effective_opts = options.clone();
+        if effective_opts.timeout_secs.is_none() {
+            effective_opts.timeout_secs = Some(session.profile.query_timeout_secs);
+        }
+
+        let total_start = Instant::now();
+        let exec_res = session
+            .driver_session
+            .execute_query(&sql, &effective_opts, cancel_token)
+            .await;
+        self.cancel_registry.remove(&qid);
+        let total_duration_ms = total_start.elapsed().as_millis() as u64;
+
+        match exec_res {
+            Ok(results) => {
+                let total_rows: u64 = results
+                    .iter()
+                    .map(|r| r.affected_rows.unwrap_or(r.rows.len() as u64))
+                    .sum();
+
+                let _ = self
+                    .store
+                    .record_query_history(&QueryHistoryEntry {
+                        id: Uuid::new_v4().to_string(),
+                        profile_id: Some(session.profile.id.clone()),
+                        profile_name: Some(session.profile.name.clone()),
+                        engine: session.profile.engine.as_str().to_string(),
+                        database_name: effective_opts
+                            .database
+                            .clone()
+                            .or_else(|| session.profile.default_database.clone()),
+                        sql_text: sql,
+                        duration_ms: total_duration_ms,
+                        row_count: Some(total_rows),
+                        status: "success".to_string(),
+                        error_message: None,
+                        is_favorite: false,
+                        executed_at: Utc::now().to_rfc3339(),
+                    })
+                    .await;
+
+                let in_transaction = session.driver_session.in_transaction().await;
+                Ok(QueryExecutionResponse {
+                    query_id: qid,
+                    results,
+                    total_duration_ms,
+                    in_transaction,
+                })
+            }
+            Err(err) => {
+                let _ = self
+                    .store
+                    .record_query_history(&QueryHistoryEntry {
+                        id: Uuid::new_v4().to_string(),
+                        profile_id: Some(session.profile.id.clone()),
+                        profile_name: Some(session.profile.name.clone()),
+                        engine: session.profile.engine.as_str().to_string(),
+                        database_name: effective_opts.database,
+                        sql_text: sql,
+                        duration_ms: total_duration_ms,
+                        row_count: None,
+                        status: "error".to_string(),
+                        error_message: Some(err.message.clone()),
+                        is_favorite: false,
+                        executed_at: Utc::now().to_rfc3339(),
+                    })
+                    .await;
+
+                self.store.append_log(
+                    "ERROR",
+                    "query",
+                    Some(&session.profile.name),
+                    &format!("SQL error: {}", err.message),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn apply_crud_internal(
+        &self,
+        session_id: String,
+        request: CrudBatchRequest,
+    ) -> AppResult<QueryExecutionResponse> {
+        let session = self.sessions.get_session(&session_id).await?;
+        if session.profile.read_only {
+            return Err(AppError::new(
+                ErrorCategory::ReadOnlyViolation,
+                "Cannot modify table rows while connection is in Read-Only mode.",
+            ));
+        }
+        let structure = session
+            .driver_session
+            .get_table_structure(&request.table)
+            .await?;
+        let stmts = generate_crud_statements(&request, &structure, session.profile.engine)?;
+        if stmts.is_empty() {
+            return Ok(QueryExecutionResponse {
+                query_id: Uuid::new_v4().to_string(),
+                results: Vec::new(),
+                total_duration_ms: 0,
+                in_transaction: session.driver_session.in_transaction().await,
+            });
+        }
+
+        let script = stmts.join("\n");
+        self.exec_sql_internal(
+            session_id,
+            None,
+            script,
+            QueryOptions {
+                database: request.table.database,
+                limit: None,
+                timeout_secs: Some(session.profile.query_timeout_secs),
+                confirmed_destructive: true,
+                explain: false,
+                explain_analyze: false,
+            },
+        )
+        .await
+    }
+
+    pub async fn export_rows_internal(
+        &self,
+        session_id: Option<String>,
+        file_path: String,
+        format: String,
+        table_name: Option<String>,
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<serde_json::Value>>,
+    ) -> AppResult<usize> {
+        let safe_path = validate_safe_file_path(&file_path)?;
+        let engine = if let Some(sid) = session_id {
+            self.sessions
+                .get_session(&sid)
+                .await
+                .map(|s| s.profile.engine)
+                .unwrap_or(crate::models::DatabaseEngine::Mysql)
+        } else {
+            crate::models::DatabaseEngine::Mysql
+        };
+
+        let fmt = format.trim().to_lowercase();
+        let content = match fmt.as_str() {
+            "csv" | "tsv" => {
+                let sep = if fmt == "tsv" { '\t' } else { ',' };
+                let mut out = String::new();
+                let header: Vec<String> = columns
+                    .iter()
+                    .map(|c| escape_delimited(&c.name, sep))
+                    .collect();
+                out.push_str(&header.join(&sep.to_string()));
+                out.push('\n');
+
+                for r in &rows {
+                    let cells: Vec<String> = r
+                        .iter()
+                        .map(|v| match v {
+                            serde_json::Value::Null => String::new(),
+                            serde_json::Value::String(s) => escape_delimited(s, sep),
+                            other => escape_delimited(&other.to_string(), sep),
+                        })
+                        .collect();
+                    out.push_str(&cells.join(&sep.to_string()));
+                    out.push('\n');
+                }
+                out
+            }
+            "json" => {
+                let mut list = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let mut obj = serde_json::Map::new();
+                    for (i, col) in columns.iter().enumerate() {
+                        obj.insert(
+                            col.name.clone(),
+                            r.get(i).cloned().unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                    list.push(serde_json::Value::Object(obj));
+                }
+                serde_json::to_string_pretty(&list)
+                    .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?
+            }
+            "sql" => {
+                let tbl = table_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("exported_rows");
+                let col_idents: Vec<String> = columns
+                    .iter()
+                    .map(|c| quote_ident(&c.name, engine))
+                    .collect();
+                let mut out = String::new();
+                for r in &rows {
+                    let vals: Vec<String> = r.iter().map(json_value_to_sql_literal).collect();
+                    out.push_str(&format!(
+                        "INSERT INTO {} ({}) VALUES ({});\n",
+                        quote_ident(tbl, engine),
+                        col_idents.join(", "),
+                        vals.join(", ")
+                    ));
+                }
+                out
+            }
+            _ => {
+                return Err(AppError::validation(format!(
+                    "Unsupported export format '{}'",
+                    format
+                )))
+            }
+        };
+
+        tokio::fs::write(&safe_path, content.as_bytes())
+            .await
+            .map_err(|e| {
+                AppError::new(
+                    ErrorCategory::FileAccessError,
+                    format!("Failed to write export file: {}", safe_path.display()),
+                )
+                .with_detail(e.to_string())
+            })?;
+
+        self.store.append_log(
+            "INFO",
+            "export",
+            None,
+            &format!(
+                "Exported {} row(s) as {} to {}",
+                rows.len(),
+                fmt.to_uppercase(),
+                safe_path.display()
+            ),
+        );
+
+        Ok(rows.len())
+    }
+}
+
+fn escape_delimited(val: &str, sep: char) -> String {
+    if val.contains(sep) || val.contains('"') || val.contains('\n') || val.contains('\r') {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn arg_req<T: DeserializeOwned>(args: &Value, key: &str) -> AppResult<T> {
+    let val = args
+        .get(key)
+        .cloned()
+        .ok_or_else(|| AppError::validation(format!("Missing required argument '{}'", key)))?;
+    serde_json::from_value(val)
+        .map_err(|e| AppError::validation(format!("Invalid argument '{}': {}", key, e)))
+}
+
+fn arg_opt<T: DeserializeOwned>(args: &Value, key: &str) -> AppResult<Option<T>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| AppError::validation(format!("Invalid argument '{}': {}", key, e))),
+    }
+}
+
+fn to_json<T: serde::Serialize>(val: T) -> AppResult<Value> {
+    serde_json::to_value(val).map_err(|e| AppError::new(ErrorCategory::InternalError, e.to_string()))
+}
+
+/// Unified command dispatcher shared by the loopback dev bridge (`http_bridge.rs`).
+pub async fn dispatch_rpc_command(
+    state: &Arc<AppState>,
+    cmd: &str,
+    args: Value,
+) -> AppResult<Value> {
+    match cmd {
+        "list_connection_groups" => to_json(state.store.list_groups().await?),
+        "save_connection_group" => {
+            let id: Option<String> = arg_opt(&args, "id")?;
+            let name: String = arg_req(&args, "name")?;
+            let color: Option<String> = arg_opt(&args, "color")?;
+            to_json(state.store.save_group(id, name, color).await?)
+        }
+        "delete_connection_group" => {
+            let group_id: String = arg_req(&args, "groupId")?;
+            state.store.delete_group(&group_id).await?;
+            Ok(Value::Null)
+        }
+        "list_connection_profiles" => to_json(state.store.list_profiles().await?),
+        "save_connection_profile" => {
+            let input: ConnectionInput = arg_req(&args, "input")?;
+            to_json(state.store.save_profile(input, &state.vault).await?)
+        }
+        "duplicate_connection_profile" => {
+            let profile_id: String = arg_req(&args, "profileId")?;
+            to_json(state.store.duplicate_profile(&profile_id).await?)
+        }
+        "delete_connection_profile" => {
+            let profile_id: String = arg_req(&args, "profileId")?;
+            let delete_credentials: bool = arg_opt(&args, "deleteCredentials")?.unwrap_or(true);
+            state
+                .store
+                .delete_profile(&profile_id, delete_credentials, &state.vault)
+                .await?;
+            Ok(Value::Null)
+        }
+        "test_ssh_config" => {
+            let input: ConnectionInput = arg_req(&args, "input")?;
+            let res = state.sessions.test_draft_ssh(&input, &state.vault).await;
+            match &res {
+                Ok(ok) => state.store.append_log(
+                    "INFO",
+                    "ssh",
+                    Some(&input.name),
+                    &format!("SSH test succeeded ({} in {} ms)", ok.endpoint, ok.latency_ms),
+                ),
+                Err(err) => state.store.append_log(
+                    "ERROR",
+                    "ssh",
+                    Some(&input.name),
+                    &format!("SSH test failed: {}", err.message),
+                ),
+            }
+            to_json(res?)
+        }
+        "test_connection_config" => {
+            let input: ConnectionInput = arg_req(&args, "input")?;
+            let res = state
+                .sessions
+                .test_draft_connection(&input, &state.vault)
+                .await;
+            match &res {
+                Ok(info) => state.store.append_log(
+                    "INFO",
+                    "connection",
+                    Some(&input.name),
+                    &format!("Connection test OK: {} ({} ms)", info.version, info.latency_ms),
+                ),
+                Err(err) => state.store.append_log(
+                    "ERROR",
+                    "connection",
+                    Some(&input.name),
+                    &format!("Connection test failed: {}", err.message),
+                ),
+            }
+            to_json(res?)
+        }
+        "connect_profile" => {
+            let profile_id: String = arg_req(&args, "profileId")?;
+            let profile = state.store.get_profile(&profile_id).await?;
+            let session = state
+                .sessions
+                .connect_profile(profile.clone(), &state.vault)
+                .await?;
+            let _ = state.store.touch_last_connected(&profile_id).await;
+            state.store.append_log(
+                "INFO",
+                "connection",
+                Some(&profile.name),
+                &format!(
+                    "Connected to {} ({})",
+                    session.server.version, session.server.host_summary
+                ),
+            );
+            to_json(session)
+        }
+        "disconnect_session" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            state.sessions.disconnect_session(&session_id).await?;
+            Ok(Value::Null)
+        }
+        "list_active_sessions" => to_json(state.sessions.list_active_sessions().await),
+        "list_databases" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.list_databases().await?)
+        }
+        "list_schemas" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let database: Option<String> = arg_opt(&args, "database")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(
+                session
+                    .driver_session
+                    .list_schemas(database.as_deref())
+                    .await?,
+            )
+        }
+        "list_schema_objects" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let database: Option<String> = arg_opt(&args, "database")?;
+            let schema: Option<String> = arg_opt(&args, "schema")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(
+                session
+                    .driver_session
+                    .list_objects(database.as_deref(), schema.as_deref())
+                    .await?,
+            )
+        }
+        "get_table_structure" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let table: TableRef = arg_req(&args, "table")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.get_table_structure(&table).await?)
+        }
+        "get_table_indexes" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let table: TableRef = arg_req(&args, "table")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.get_table_indexes(&table).await?)
+        }
+        "get_table_constraints" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let table: TableRef = arg_req(&args, "table")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.get_table_constraints(&table).await?)
+        }
+        "get_table_relations" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let table: TableRef = arg_req(&args, "table")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.get_table_relations(&table).await?)
+        }
+        "check_sql_risk" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let sql: String = arg_req(&args, "sql")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            let mut analysis = analyze_sql_risk(&sql, session.profile.read_only);
+            if !session.profile.confirm_destructive && analysis.level == RiskLevel::High {
+                analysis.requires_confirmation = false;
+            }
+            to_json(analysis)
+        }
+        "extract_statement_at_cursor" => {
+            let sql: String = arg_req(&args, "sql")?;
+            let cursor_offset: usize = arg_req(&args, "cursorOffset")?;
+            to_json(statement_at_offset(&sql, cursor_offset))
+        }
+        "execute_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let query_id: Option<String> = arg_opt(&args, "queryId")?;
+            let sql: String = arg_req(&args, "sql")?;
+            let options: QueryOptions = arg_req(&args, "options")?;
+            to_json(
+                state
+                    .exec_sql_internal(session_id, query_id, sql, options)
+                    .await?,
+            )
+        }
+        "cancel_running_query" => {
+            let query_id: String = arg_req(&args, "queryId")?;
+            if let Some(session_id) = state.cancel_registry.cancel(&query_id) {
+                if let Ok(session) = state.sessions.get_session(&session_id).await {
+                    let _ = session.driver_session.cancel_running_query().await;
+                }
+                return to_json(true);
+            }
+            to_json(false)
+        }
+        "begin_transaction" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            session.driver_session.begin_transaction().await?;
+            Ok(Value::Null)
+        }
+        "commit_transaction" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            session.driver_session.commit_transaction().await?;
+            Ok(Value::Null)
+        }
+        "rollback_transaction" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            session.driver_session.rollback_transaction().await?;
+            Ok(Value::Null)
+        }
+        "preview_table_data" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: DataPreviewRequest = arg_req(&args, "request")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.preview_table_data(&request).await?)
+        }
+        "preview_filter_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let filter: FilterGroup = arg_req(&args, "filter")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            let clause = build_where_clause(Some(&filter), None, &[], session.profile.engine)?;
+            to_json(clause.unwrap_or_else(|| "/* No active filter rules */".to_string()))
+        }
+        "generate_table_crud_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: CrudBatchRequest = arg_req(&args, "request")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            if session.profile.read_only {
+                return Err(AppError::new(
+                    ErrorCategory::ReadOnlyViolation,
+                    "Cannot modify table rows while connection is in Read-Only mode.",
+                ));
+            }
+            let structure = session
+                .driver_session
+                .get_table_structure(&request.table)
+                .await?;
+            to_json(generate_crud_statements(
+                &request,
+                &structure,
+                session.profile.engine,
+            )?)
+        }
+        "apply_table_crud" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: CrudBatchRequest = arg_req(&args, "request")?;
+            to_json(state.apply_crud_internal(session_id, request).await?)
+        }
+        "export_schema_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let scope: ExportScope = arg_req(&args, "scope")?;
+            let options: SchemaExportOptions = arg_req(&args, "options")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(session.driver_session.export_schema(&scope, &options).await?)
+        }
+        "export_rows_to_file" => {
+            let session_id: Option<String> = arg_opt(&args, "sessionId")?;
+            let file_path: String = arg_req(&args, "filePath")?;
+            let format: String = arg_req(&args, "format")?;
+            let table_name: Option<String> = arg_opt(&args, "tableName")?;
+            let columns: Vec<ColumnMeta> = arg_req(&args, "columns")?;
+            let rows: Vec<Vec<Value>> = arg_req(&args, "rows")?;
+            to_json(
+                state
+                    .export_rows_internal(session_id, file_path, format, table_name, columns, rows)
+                    .await?,
+            )
+        }
+        "list_query_history" => {
+            let search: Option<String> = arg_opt(&args, "search")?;
+            let profile_id: Option<String> = arg_opt(&args, "profileId")?;
+            let favorites_only: bool = arg_opt(&args, "favoritesOnly")?.unwrap_or(false);
+            let limit: u32 = arg_opt(&args, "limit")?.unwrap_or(200);
+            to_json(
+                state
+                    .store
+                    .list_query_history(
+                        search.as_deref(),
+                        profile_id.as_deref(),
+                        favorites_only,
+                        limit,
+                    )
+                    .await?,
+            )
+        }
+        "toggle_history_favorite" => {
+            let id: String = arg_req(&args, "id")?;
+            let is_favorite: bool = arg_req(&args, "isFavorite")?;
+            state.store.toggle_history_favorite(&id, is_favorite).await?;
+            Ok(Value::Null)
+        }
+        "clear_query_history" => {
+            let keep_favorites: bool = arg_opt(&args, "keepFavorites")?.unwrap_or(true);
+            state.store.clear_query_history(keep_favorites).await?;
+            Ok(Value::Null)
+        }
+        "list_sql_snippets" => to_json(state.store.list_snippets().await?),
+        "save_sql_snippet" => {
+            let snippet: SqlSnippet = arg_req(&args, "snippet")?;
+            to_json(state.store.save_snippet(snippet).await?)
+        }
+        "delete_sql_snippet" => {
+            let id: String = arg_req(&args, "id")?;
+            state.store.delete_snippet(&id).await?;
+            Ok(Value::Null)
+        }
+        "list_saved_queries" => to_json(state.store.list_saved_queries().await?),
+        "save_named_query" => {
+            let query: SavedQuery = arg_req(&args, "query")?;
+            to_json(state.store.save_named_query(query).await?)
+        }
+        "get_app_settings" => to_json(state.store.get_settings().await?),
+        "save_app_settings" => {
+            let settings: AppSettings = arg_req(&args, "settings")?;
+            to_json(state.store.save_settings(&settings).await?)
+        }
+        "list_app_logs" => to_json(state.store.list_logs()),
+        "clear_app_logs" => {
+            state.store.clear_logs();
+            Ok(Value::Null)
+        }
+        "generate_create_table_ddl" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let spec: CreateTableSpec = arg_req(&args, "spec")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(gen_create_ddl(&spec, session.profile.engine)?)
+        }
+        "generate_alter_table_ddl" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let spec: AlterTableSpec = arg_req(&args, "spec")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(gen_alter_ddl(&spec, session.profile.engine)?)
+        }
+        "create_database" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let name: String = arg_req(&args, "name")?;
+            let charset: Option<String> = arg_opt(&args, "charset")?;
+            create_database_internal(state, &session_id, &name, charset.as_deref()).await?;
+            Ok(Value::Null)
+        }
+        "drop_database_object" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let kind: String = arg_req(&args, "kind")?;
+            let database: Option<String> = arg_opt(&args, "database")?;
+            let schema: Option<String> = arg_opt(&args, "schema")?;
+            let name: String = arg_req(&args, "name")?;
+            drop_object_internal(
+                state,
+                &session_id,
+                &kind,
+                database.as_deref(),
+                schema.as_deref(),
+                &name,
+            )
+            .await?;
+            Ok(Value::Null)
+        }
+        "inspect_object_ddl" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let kind: String = arg_req(&args, "kind")?;
+            let database: Option<String> = arg_opt(&args, "database")?;
+            let schema: Option<String> = arg_opt(&args, "schema")?;
+            let name: String = arg_req(&args, "name")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(inspect_ddl_impl(&session, &kind, database, schema, &name).await?)
+        }
+        "get_erd_diagram" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let database: Option<String> = arg_opt(&args, "database")?;
+            let schema: Option<String> = arg_opt(&args, "schema")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(build_erd_diagram(&session, database, schema).await?)
+        }
+        "get_server_monitor" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let database: Option<String> = arg_opt(&args, "database")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(collect_server_monitor(&session, database).await?)
+        }
+        "kill_server_process" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let pid: i64 = arg_req(&args, "pid")?;
+            let query_only: bool = arg_opt(&args, "queryOnly")?.unwrap_or(true);
+            let session = state.sessions.get_session(&session_id).await?;
+            kill_proc_impl(&session, pid, query_only).await?;
+            Ok(Value::Null)
+        }
+        "list_db_users" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(list_database_users(&session).await?)
+        }
+        "get_user_grants" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let username: String = arg_req(&args, "username")?;
+            let host: Option<String> = arg_opt(&args, "host")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(list_user_grants(&session, &username, host.as_deref()).await?)
+        }
+        "generate_create_user_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let spec: UserAccountSpec = arg_req(&args, "spec")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(gen_create_user(&spec, session.profile.engine)?)
+        }
+        "generate_drop_user_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let username: String = arg_req(&args, "username")?;
+            let host: Option<String> = arg_opt(&args, "host")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(gen_drop_user(&username, host.as_deref(), session.profile.engine)?)
+        }
+        "generate_privilege_sql" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let spec: PrivilegeChangeSpec = arg_req(&args, "spec")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            to_json(gen_priv_sql(&spec, session.profile.engine)?)
+        }
+        "preview_data_import" => {
+            let source: ImportPreviewRequest = arg_req(&args, "source")?;
+            to_json(preview_import_source(&source).await?)
+        }
+        "execute_data_import" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: ImportExecuteRequest = arg_req(&args, "request")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            let res = exec_import_impl(&session, &request).await?;
+            if !request.preview_only {
+                state.store.append_log(
+                    "INFO",
+                    "import",
+                    Some(&session.profile.name),
+                    &format!(
+                        "Imported {} row(s) into {} ({} failed)",
+                        res.inserted_rows, request.target_table, res.failed_rows
+                    ),
+                );
+            }
+            to_json(res)
+        }
+        "list_import_templates" => to_json(state.store.list_import_templates().await?),
+        "save_import_template" => {
+            let name: String = arg_req(&args, "name")?;
+            let mappings: Vec<ImportColumnMapping> = arg_req(&args, "mappings")?;
+            to_json(state.store.save_import_template(name, mappings).await?)
+        }
+        "delete_import_template" => {
+            let id: String = arg_req(&args, "id")?;
+            state.store.delete_import_template(&id).await?;
+            Ok(Value::Null)
+        }
+        "execute_rich_export" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: RichExportRequest = arg_req(&args, "request")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            let res = exec_export_impl(&session, &request).await?;
+            state.store.append_log(
+                "INFO",
+                "export",
+                Some(&session.profile.name),
+                &format!(
+                    "Exported {} ({} bytes)",
+                    res.suggested_file_name, res.bytes_written
+                ),
+            );
+            to_json(res)
+        }
+        "detect_native_backup_tools" => to_json(detect_native_tools().await),
+        "run_database_backup" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: BackupRequest = arg_req(&args, "request")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            let res = run_backup(&session, &request, &state.vault).await?;
+            state.store.append_log(
+                "INFO",
+                "backup",
+                Some(&session.profile.name),
+                &format!(
+                    "Backup completed via {} ({} bytes)",
+                    res.method_used, res.size_bytes
+                ),
+            );
+            to_json(res)
+        }
+        "run_database_restore" => {
+            let session_id: String = arg_req(&args, "sessionId")?;
+            let request: RestoreRequest = arg_req(&args, "request")?;
+            let session = state.sessions.get_session(&session_id).await?;
+            let res = run_restore(&session, &request, &state.vault).await?;
+            state.store.append_log(
+                "WARN",
+                "restore",
+                Some(&session.profile.name),
+                &format!(
+                    "Restore executed {} statement(s) via {}",
+                    res.statements_executed, res.method_used
+                ),
+            );
+            to_json(res)
+        }
+        "run_schema_compare" => {
+            let request: SchemaCompareRequest = arg_req(&args, "request")?;
+            let src = state.sessions.get_session(&request.source_session_id).await?;
+            let tgt = state.sessions.get_session(&request.target_session_id).await?;
+            to_json(run_schema_cmp_impl(&src, &tgt, &request).await?)
+        }
+        "run_data_compare" => {
+            let request: DataCompareRequest = arg_req(&args, "request")?;
+            let src = state.sessions.get_session(&request.source_session_id).await?;
+            let tgt = state.sessions.get_session(&request.target_session_id).await?;
+            to_json(run_data_cmp_impl(&src, &tgt, &request).await?)
+        }
+        "execute_sync_sql" => {
+            let request: SyncExecutionRequest = arg_req(&args, "request")?;
+            let tgt = state.sessions.get_session(&request.target_session_id).await?;
+            let res = execute_synchronization_script(&tgt, &request).await?;
+            state.store.append_log(
+                if res.succeeded { "INFO" } else { "ERROR" },
+                "sync",
+                Some(&tgt.profile.name),
+                &format!(
+                    "Synchronization ran {} statement(s) (succeeded={})",
+                    res.statements_executed, res.succeeded
+                ),
+            );
+            to_json(res)
+        }
+        "list_compare_profiles" => to_json(state.store.list_compare_profiles().await?),
+        "save_compare_profile" => {
+            let name: String = arg_req(&args, "name")?;
+            let config_json: String = arg_req(&args, "configJson")?;
+            to_json(state.store.save_compare_profile(name, config_json).await?)
+        }
+        "delete_compare_profile" => {
+            let id: String = arg_req(&args, "id")?;
+            state.store.delete_compare_profile(&id).await?;
+            Ok(Value::Null)
+        }
+        "preview_data_transfer" => {
+            let request: TransferPreviewRequest = arg_req(&args, "request")?;
+            let src = state.sessions.get_session(&request.source_session_id).await?;
+            let tgt = state.sessions.get_session(&request.target_session_id).await?;
+            to_json(preview_transfer(&src, &tgt, &request).await?)
+        }
+        "execute_data_transfer" => {
+            let request: DataTransferRequest = arg_req(&args, "request")?;
+            to_json(state.run_data_transfer(request).await?)
+        }
+        "cancel_data_transfer" => {
+            let job_id: String = arg_req(&args, "jobId")?;
+            to_json(state.cancel_registry.cancel(&job_id).is_some())
+        }
+        "list_workspace_sessions" => to_json(state.store.list_workspace_sessions().await?),
+        "save_workspace_session" => {
+            let name: String = arg_req(&args, "name")?;
+            let state_json: String = arg_req(&args, "stateJson")?;
+            to_json(state.store.save_workspace_session(name, state_json).await?)
+        }
+        "delete_workspace_session" => {
+            let id: String = arg_req(&args, "id")?;
+            state.store.delete_workspace_session(&id).await?;
+            Ok(Value::Null)
+        }
+        other => Err(AppError::validation(format!("Unknown RPC command '{}'", other))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Tauri Commands (thin wrappers over Arc<AppState>)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn list_connection_groups(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<ConnectionGroup>> {
+    state.store.list_groups().await
+}
+
+#[tauri::command]
+pub async fn save_connection_group(
+    state: State<'_, Arc<AppState>>,
+    id: Option<String>,
+    name: String,
+    color: Option<String>,
+) -> AppResult<ConnectionGroup> {
+    state.store.save_group(id, name, color).await
+}
+
+#[tauri::command]
+pub async fn delete_connection_group(
+    state: State<'_, Arc<AppState>>,
+    group_id: String,
+) -> AppResult<()> {
+    state.store.delete_group(&group_id).await
+}
+
+#[tauri::command]
+pub async fn list_connection_profiles(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<ConnectionProfile>> {
+    state.store.list_profiles().await
+}
+
+#[tauri::command]
+pub async fn save_connection_profile(
+    state: State<'_, Arc<AppState>>,
+    input: ConnectionInput,
+) -> AppResult<ConnectionProfile> {
+    state.store.save_profile(input, &state.vault).await
+}
+
+#[tauri::command]
+pub async fn duplicate_connection_profile(
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> AppResult<ConnectionProfile> {
+    state.store.duplicate_profile(&profile_id).await
+}
+
+#[tauri::command]
+pub async fn delete_connection_profile(
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+    delete_credentials: bool,
+) -> AppResult<()> {
+    state
+        .store
+        .delete_profile(&profile_id, delete_credentials, &state.vault)
+        .await
+}
+
+#[tauri::command]
+pub async fn test_ssh_config(
+    state: State<'_, Arc<AppState>>,
+    input: ConnectionInput,
+) -> AppResult<SshTestResult> {
+    state.sessions.test_draft_ssh(&input, &state.vault).await
+}
+
+#[tauri::command]
+pub async fn test_connection_config(
+    state: State<'_, Arc<AppState>>,
+    input: ConnectionInput,
+) -> AppResult<ServerInfo> {
+    state
+        .sessions
+        .test_draft_connection(&input, &state.vault)
+        .await
+}
+
+#[tauri::command]
+pub async fn connect_profile(
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> AppResult<ActiveSessionInfo> {
+    let profile = state.store.get_profile(&profile_id).await?;
+    let session = state
+        .sessions
+        .connect_profile(profile, &state.vault)
+        .await?;
+    let _ = state.store.touch_last_connected(&profile_id).await;
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn disconnect_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<()> {
+    state.sessions.disconnect_session(&session_id).await
+}
+
+#[tauri::command]
+pub async fn list_active_sessions(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<ActiveSessionInfo>> {
+    Ok(state.sessions.list_active_sessions().await)
+}
+
+#[tauri::command]
+pub async fn list_databases(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<Vec<DatabaseItem>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.list_databases().await
+}
+
+#[tauri::command]
+pub async fn list_schemas(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    database: Option<String>,
+) -> AppResult<Vec<SchemaItem>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session
+        .driver_session
+        .list_schemas(database.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn list_schema_objects(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    database: Option<String>,
+    schema: Option<String>,
+) -> AppResult<SchemaObjects> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session
+        .driver_session
+        .list_objects(database.as_deref(), schema.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn get_table_structure(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    table: TableRef,
+) -> AppResult<TableStructure> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.get_table_structure(&table).await
+}
+
+#[tauri::command]
+pub async fn get_table_indexes(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    table: TableRef,
+) -> AppResult<Vec<IndexInfo>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.get_table_indexes(&table).await
+}
+
+#[tauri::command]
+pub async fn get_table_constraints(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    table: TableRef,
+) -> AppResult<Vec<ConstraintInfo>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.get_table_constraints(&table).await
+}
+
+#[tauri::command]
+pub async fn get_table_relations(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    table: TableRef,
+) -> AppResult<Vec<ForeignKeyRelation>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.get_table_relations(&table).await
+}
+
+#[tauri::command]
+pub async fn check_sql_risk(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    sql: String,
+) -> AppResult<RiskAnalysis> {
+    let session = state.sessions.get_session(&session_id).await?;
+    let mut analysis = analyze_sql_risk(&sql, session.profile.read_only);
+    if !session.profile.confirm_destructive && analysis.level == RiskLevel::High {
+        analysis.requires_confirmation = false;
+    }
+    Ok(analysis)
+}
+
+#[tauri::command]
+pub async fn extract_statement_at_cursor(sql: String, cursor_offset: usize) -> Option<String> {
+    statement_at_offset(&sql, cursor_offset)
+}
+
+#[tauri::command]
+pub async fn execute_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    query_id: Option<String>,
+    sql: String,
+    options: QueryOptions,
+) -> AppResult<QueryExecutionResponse> {
+    state
+        .exec_sql_internal(session_id, query_id, sql, options)
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_running_query(
+    state: State<'_, Arc<AppState>>,
+    query_id: String,
+) -> AppResult<bool> {
+    if let Some(session_id) = state.cancel_registry.cancel(&query_id) {
+        if let Ok(session) = state.sessions.get_session(&session_id).await {
+            let _ = session.driver_session.cancel_running_query().await;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub async fn begin_transaction(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<()> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.begin_transaction().await
+}
+
+#[tauri::command]
+pub async fn commit_transaction(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<()> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.commit_transaction().await
+}
+
+#[tauri::command]
+pub async fn rollback_transaction(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<()> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.rollback_transaction().await
+}
+
+#[tauri::command]
+pub async fn preview_table_data(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: DataPreviewRequest,
+) -> AppResult<DataPage> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.preview_table_data(&request).await
+}
+
+#[tauri::command]
+pub async fn preview_filter_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    filter: FilterGroup,
+) -> AppResult<String> {
+    let session = state.sessions.get_session(&session_id).await?;
+    let clause = build_where_clause(Some(&filter), None, &[], session.profile.engine)?;
+    Ok(clause.unwrap_or_else(|| "/* No active filter rules */".to_string()))
+}
+
+#[tauri::command]
+pub async fn generate_table_crud_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: CrudBatchRequest,
+) -> AppResult<Vec<String>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    if session.profile.read_only {
+        return Err(AppError::new(
+            ErrorCategory::ReadOnlyViolation,
+            "Cannot modify table rows while connection is in Read-Only mode.",
+        ));
+    }
+    let structure = session
+        .driver_session
+        .get_table_structure(&request.table)
+        .await?;
+    generate_crud_statements(&request, &structure, session.profile.engine)
+}
+
+#[tauri::command]
+pub async fn apply_table_crud(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: CrudBatchRequest,
+) -> AppResult<QueryExecutionResponse> {
+    state.apply_crud_internal(session_id, request).await
+}
+
+#[tauri::command]
+pub async fn export_schema_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    scope: ExportScope,
+    options: SchemaExportOptions,
+) -> AppResult<String> {
+    let session = state.sessions.get_session(&session_id).await?;
+    session.driver_session.export_schema(&scope, &options).await
+}
+
+#[tauri::command]
+pub async fn export_rows_to_file(
+    state: State<'_, Arc<AppState>>,
+    session_id: Option<String>,
+    file_path: String,
+    format: String,
+    table_name: Option<String>,
+    columns: Vec<ColumnMeta>,
+    rows: Vec<Vec<serde_json::Value>>,
+) -> AppResult<usize> {
+    state
+        .export_rows_internal(session_id, file_path, format, table_name, columns, rows)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_query_history(
+    state: State<'_, Arc<AppState>>,
+    search: Option<String>,
+    profile_id: Option<String>,
+    favorites_only: bool,
+    limit: Option<u32>,
+) -> AppResult<Vec<QueryHistoryEntry>> {
+    state
+        .store
+        .list_query_history(
+            search.as_deref(),
+            profile_id.as_deref(),
+            favorites_only,
+            limit.unwrap_or(200),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn toggle_history_favorite(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    is_favorite: bool,
+) -> AppResult<()> {
+    state.store.toggle_history_favorite(&id, is_favorite).await
+}
+
+#[tauri::command]
+pub async fn clear_query_history(
+    state: State<'_, Arc<AppState>>,
+    keep_favorites: bool,
+) -> AppResult<()> {
+    state.store.clear_query_history(keep_favorites).await
+}
+
+#[tauri::command]
+pub async fn list_sql_snippets(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SqlSnippet>> {
+    state.store.list_snippets().await
+}
+
+#[tauri::command]
+pub async fn save_sql_snippet(
+    state: State<'_, Arc<AppState>>,
+    snippet: SqlSnippet,
+) -> AppResult<SqlSnippet> {
+    state.store.save_snippet(snippet).await
+}
+
+#[tauri::command]
+pub async fn delete_sql_snippet(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    state.store.delete_snippet(&id).await
+}
+
+#[tauri::command]
+pub async fn list_saved_queries(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SavedQuery>> {
+    state.store.list_saved_queries().await
+}
+
+#[tauri::command]
+pub async fn save_named_query(
+    state: State<'_, Arc<AppState>>,
+    query: SavedQuery,
+) -> AppResult<SavedQuery> {
+    state.store.save_named_query(query).await
+}
+
+#[tauri::command]
+pub async fn get_app_settings(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
+    state.store.get_settings().await
+}
+
+#[tauri::command]
+pub async fn save_app_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: AppSettings,
+) -> AppResult<AppSettings> {
+    state.store.save_settings(&settings).await
+}
+
+#[tauri::command]
+pub async fn list_app_logs(state: State<'_, Arc<AppState>>) -> AppResult<Vec<LogEntry>> {
+    Ok(state.store.list_logs())
+}
+
+#[tauri::command]
+pub async fn clear_app_logs(state: State<'_, Arc<AppState>>) -> AppResult<()> {
+    state.store.clear_logs();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Structure Designer, ERD, Server Monitor & User/Privilege Commands
+// ---------------------------------------------------------------------------
+
+async fn create_database_internal(
+    state: &Arc<AppState>,
+    session_id: &str,
+    name: &str,
+    charset: Option<&str>,
+) -> AppResult<()> {
+    let session = state.sessions.get_session(session_id).await?;
+    if session.profile.read_only {
+        return Err(AppError::new(
+            ErrorCategory::ReadOnlyViolation,
+            "Cannot create databases while connection is in Read-Only mode.",
+        ));
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("Database name cannot be empty."));
+    }
+    let eng = session.profile.engine;
+    let sql = match eng {
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            let cs = charset.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("utf8mb4");
+            format!("CREATE DATABASE {} CHARACTER SET {};", quote_ident(trimmed, eng), cs)
+        }
+        DatabaseEngine::Mssql => format!("CREATE DATABASE {};", quote_ident(trimmed, eng)),
+        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => {
+            if let Some(enc) = charset.map(str::trim).filter(|s| !s.is_empty()) {
+                format!("CREATE DATABASE {} ENCODING '{}';", quote_ident(trimmed, eng), enc.replace('\'', ""))
+            } else {
+                format!("CREATE DATABASE {};", quote_ident(trimmed, eng))
+            }
+        }
+        DatabaseEngine::Sqlite => {
+            return Err(AppError::unsupported("CREATE DATABASE", "SQLite (create a new SQLite file connection instead)"));
+        }
+    };
+
+    state
+        .exec_sql_internal(
+            session_id.to_string(),
+            None,
+            sql,
+            QueryOptions {
+                database: None,
+                limit: None,
+                timeout_secs: Some(20),
+                confirmed_destructive: true,
+                explain: false,
+                explain_analyze: false,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+async fn drop_object_internal(
+    state: &Arc<AppState>,
+    session_id: &str,
+    kind: &str,
+    database: Option<&str>,
+    schema: Option<&str>,
+    name: &str,
+) -> AppResult<()> {
+    let session = state.sessions.get_session(session_id).await?;
+    if session.profile.read_only {
+        return Err(AppError::new(
+            ErrorCategory::ReadOnlyViolation,
+            "Cannot drop objects while connection is in Read-Only mode.",
+        ));
+    }
+    let eng = session.profile.engine;
+    let tref = TableRef {
+        database: database.map(|s| s.to_string()),
+        schema: schema.map(|s| s.to_string()),
+        table: name.trim().to_string(),
+    };
+    let fq = crate::query::qualified_table_name(&tref, eng);
+    let sql = match kind.to_lowercase().as_str() {
+        "database" => format!("DROP DATABASE {};", quote_ident(name.trim(), eng)),
+        "view" => format!("DROP VIEW IF EXISTS {};", fq),
+        "trigger" => format!("DROP TRIGGER IF EXISTS {};", fq),
+        _ => format!("DROP TABLE IF EXISTS {};", fq),
+    };
+
+    state
+        .exec_sql_internal(
+            session_id.to_string(),
+            None,
+            sql,
+            QueryOptions {
+                database: database.map(|s| s.to_string()),
+                limit: None,
+                timeout_secs: Some(20),
+                confirmed_destructive: true,
+                explain: false,
+                explain_analyze: false,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn generate_create_table_ddl(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    spec: CreateTableSpec,
+) -> AppResult<Vec<String>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    gen_create_ddl(&spec, session.profile.engine)
+}
+
+#[tauri::command]
+pub async fn generate_alter_table_ddl(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    spec: AlterTableSpec,
+) -> AppResult<Vec<String>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    gen_alter_ddl(&spec, session.profile.engine)
+}
+
+#[tauri::command]
+pub async fn create_database(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    name: String,
+    charset: Option<String>,
+) -> AppResult<()> {
+    create_database_internal(&state, &session_id, &name, charset.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn drop_database_object(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    kind: String,
+    database: Option<String>,
+    schema: Option<String>,
+    name: String,
+) -> AppResult<()> {
+    drop_object_internal(
+        &state,
+        &session_id,
+        &kind,
+        database.as_deref(),
+        schema.as_deref(),
+        &name,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_object_ddl(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    kind: String,
+    database: Option<String>,
+    schema: Option<String>,
+    name: String,
+) -> AppResult<String> {
+    let session = state.sessions.get_session(&session_id).await?;
+    inspect_ddl_impl(&session, &kind, database, schema, &name).await
+}
+
+#[tauri::command]
+pub async fn get_erd_diagram(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    database: Option<String>,
+    schema: Option<String>,
+) -> AppResult<ErdDiagramData> {
+    let session = state.sessions.get_session(&session_id).await?;
+    build_erd_diagram(&session, database, schema).await
+}
+
+#[tauri::command]
+pub async fn get_server_monitor(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    database: Option<String>,
+) -> AppResult<ServerMonitorSnapshot> {
+    let session = state.sessions.get_session(&session_id).await?;
+    collect_server_monitor(&session, database).await
+}
+
+#[tauri::command]
+pub async fn kill_server_process(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    pid: i64,
+    query_only: bool,
+) -> AppResult<()> {
+    let session = state.sessions.get_session(&session_id).await?;
+    kill_proc_impl(&session, pid, query_only).await
+}
+
+#[tauri::command]
+pub async fn list_db_users(state: State<'_, Arc<AppState>>, session_id: String) -> AppResult<Vec<DbUserInfo>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    list_database_users(&session).await
+}
+
+#[tauri::command]
+pub async fn get_user_grants(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    username: String,
+    host: Option<String>,
+) -> AppResult<Vec<String>> {
+    let session = state.sessions.get_session(&session_id).await?;
+    list_user_grants(&session, &username, host.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn generate_create_user_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    spec: UserAccountSpec,
+) -> AppResult<String> {
+    let session = state.sessions.get_session(&session_id).await?;
+    gen_create_user(&spec, session.profile.engine)
+}
+
+#[tauri::command]
+pub async fn generate_drop_user_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    username: String,
+    host: Option<String>,
+) -> AppResult<String> {
+    let session = state.sessions.get_session(&session_id).await?;
+    gen_drop_user(&username, host.as_deref(), session.profile.engine)
+}
+
+#[tauri::command]
+pub async fn generate_privilege_sql(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    spec: PrivilegeChangeSpec,
+) -> AppResult<String> {
+    let session = state.sessions.get_session(&session_id).await?;
+    gen_priv_sql(&spec, session.profile.engine)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Import, Export, Backup & Restore Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn preview_data_import(source: ImportPreviewRequest) -> AppResult<ImportPreviewResponse> {
+    preview_import_source(&source).await
+}
+
+#[tauri::command]
+pub async fn execute_data_import(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: ImportExecuteRequest,
+) -> AppResult<ImportExecutionReport> {
+    let session = state.sessions.get_session(&session_id).await?;
+    exec_import_impl(&session, &request).await
+}
+
+#[tauri::command]
+pub async fn list_import_templates(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<ImportMappingTemplate>> {
+    state.store.list_import_templates().await
+}
+
+#[tauri::command]
+pub async fn save_import_template(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    mappings: Vec<ImportColumnMapping>,
+) -> AppResult<ImportMappingTemplate> {
+    state.store.save_import_template(name, mappings).await
+}
+
+#[tauri::command]
+pub async fn delete_import_template(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<()> {
+    state.store.delete_import_template(&id).await
+}
+
+#[tauri::command]
+pub async fn execute_rich_export(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: RichExportRequest,
+) -> AppResult<RichExportResult> {
+    let session = state.sessions.get_session(&session_id).await?;
+    exec_export_impl(&session, &request).await
+}
+
+#[tauri::command]
+pub async fn detect_native_backup_tools() -> AppResult<Vec<NativeToolStatus>> {
+    Ok(detect_native_tools().await)
+}
+
+#[tauri::command]
+pub async fn run_database_backup(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: BackupRequest,
+) -> AppResult<BackupResult> {
+    let session = state.sessions.get_session(&session_id).await?;
+    run_backup(&session, &request, &state.vault).await
+}
+
+#[tauri::command]
+pub async fn run_database_restore(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    request: RestoreRequest,
+) -> AppResult<RestoreResult> {
+    let session = state.sessions.get_session(&session_id).await?;
+    run_restore(&session, &request, &state.vault).await
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Database Schema Compare, Data Compare & Synchronization
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn run_schema_compare(
+    state: State<'_, Arc<AppState>>,
+    request: SchemaCompareRequest,
+) -> AppResult<SchemaCompareResult> {
+    let src = state.sessions.get_session(&request.source_session_id).await?;
+    let tgt = state.sessions.get_session(&request.target_session_id).await?;
+    run_schema_cmp_impl(&src, &tgt, &request).await
+}
+
+#[tauri::command]
+pub async fn run_data_compare(
+    state: State<'_, Arc<AppState>>,
+    request: DataCompareRequest,
+) -> AppResult<DataCompareResult> {
+    let src = state.sessions.get_session(&request.source_session_id).await?;
+    let tgt = state.sessions.get_session(&request.target_session_id).await?;
+    run_data_cmp_impl(&src, &tgt, &request).await
+}
+
+#[tauri::command]
+pub async fn execute_sync_sql(
+    state: State<'_, Arc<AppState>>,
+    request: SyncExecutionRequest,
+) -> AppResult<SyncExecutionResult> {
+    let tgt = state.sessions.get_session(&request.target_session_id).await?;
+    execute_synchronization_script(&tgt, &request).await
+}
+
+#[tauri::command]
+pub async fn list_compare_profiles(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<CompareProfile>> {
+    state.store.list_compare_profiles().await
+}
+
+#[tauri::command]
+pub async fn save_compare_profile(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    config_json: String,
+) -> AppResult<CompareProfile> {
+    state.store.save_compare_profile(name, config_json).await
+}
+
+#[tauri::command]
+pub async fn delete_compare_profile(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<()> {
+    state.store.delete_compare_profile(&id).await
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: Cross-engine Data Transfer & Workspace Sessions
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn preview_data_transfer(
+    state: State<'_, Arc<AppState>>,
+    request: TransferPreviewRequest,
+) -> AppResult<TransferPreviewResult> {
+    let src = state.sessions.get_session(&request.source_session_id).await?;
+    let tgt = state.sessions.get_session(&request.target_session_id).await?;
+    preview_transfer(&src, &tgt, &request).await
+}
+
+#[tauri::command]
+pub async fn execute_data_transfer(
+    state: State<'_, Arc<AppState>>,
+    request: DataTransferRequest,
+) -> AppResult<DataTransferResult> {
+    state.run_data_transfer(request).await
+}
+
+#[tauri::command]
+pub async fn cancel_data_transfer(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> AppResult<bool> {
+    Ok(state.cancel_registry.cancel(&job_id).is_some())
+}
+
+#[tauri::command]
+pub async fn list_workspace_sessions(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<WorkspaceSession>> {
+    state.store.list_workspace_sessions().await
+}
+
+#[tauri::command]
+pub async fn save_workspace_session(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    state_json: String,
+) -> AppResult<WorkspaceSession> {
+    state.store.save_workspace_session(name, state_json).await
+}
+
+#[tauri::command]
+pub async fn delete_workspace_session(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<()> {
+    state.store.delete_workspace_session(&id).await
+}

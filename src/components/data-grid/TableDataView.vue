@@ -1,0 +1,726 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Download,
+  Filter,
+  KeyRound,
+  Layers,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  Upload,
+} from 'lucide-vue-next';
+import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
+import FilterBuilderBar from '@/components/data-grid/FilterBuilderBar.vue';
+import { backendApi, normalizeAppError } from '@/services/api';
+import { formatRowsForClipboard } from '@/services/sqlTools';
+import { useActivityStore } from '@/stores/activityStore';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { useToastStore } from '@/stores/toastStore';
+import { useWorkspaceStore } from '@/stores/workspaceStore';
+import type {
+  DataPage,
+  FilterGroup,
+  RowMutation,
+  SortSpec,
+  TableRef,
+  WorkspaceTab,
+} from '@/types/database';
+
+const props = defineProps<{
+  tab: WorkspaceTab;
+}>();
+
+const activityStore = useActivityStore();
+const connStore = useConnectionStore();
+const workspaceStore = useWorkspaceStore();
+const toasts = useToastStore();
+
+const loading = ref(false);
+const applyingCrud = ref(false);
+const previewingSql = ref(false);
+const loadingLabel = ref('Loading table rows…');
+const pageData = ref<DataPage | null>(null);
+const page = ref(1);
+const pageSize = ref(100);
+const sort = ref<SortSpec | null>(null);
+const quickSearch = ref('');
+const showFilterBuilder = ref(false);
+const filterGroup = ref<FilterGroup>({ logic: 'AND', rules: [] });
+
+// Staged CRUD state
+const editedCells = reactive<Record<string, Record<string, unknown>>>({});
+const deletedRows = reactive<Record<number, boolean>>({});
+const insertedRows = ref<Record<string, unknown>[]>([]);
+const selectedRowIdx = ref<number | null>(null);
+
+const editingCell = ref<{ rowIdx: number; colIdx: number; draft: string; isNull: boolean } | null>(
+  null,
+);
+
+const allowUnsafeKeylessEdit = ref(false);
+const sqlPreviewModal = ref<{ statements: string[] } | null>(null);
+
+const session = computed(() =>
+  connStore.sessions.find((s) => s.sessionId === props.tab.sessionId) ?? connStore.activeSession,
+);
+
+const tableRef = computed<TableRef>(() =>
+  props.tab.tableRef ?? {
+    database: props.tab.database,
+    schema: props.tab.schema,
+    table: props.tab.title,
+  },
+);
+
+const totalPages = computed(() => {
+  const total = pageData.value?.totalRows ?? 0;
+  return Math.max(1, Math.ceil(total / pageSize.value));
+});
+
+const pendingMutationsCount = computed(() => {
+  return (
+    Object.keys(editedCells).length +
+    Object.keys(deletedRows).filter((k) => deletedRows[Number(k)]).length +
+    insertedRows.value.length
+  );
+});
+
+function clearPendingChanges() {
+  Object.keys(editedCells).forEach((k) => delete editedCells[k]);
+  Object.keys(deletedRows).forEach((k) => delete deletedRows[Number(k)]);
+  insertedRows.value = [];
+  editingCell.value = null;
+}
+
+async function fetchPage() {
+  if (!session.value) return;
+  loadingLabel.value = `Loading ${tableRef.value.table} (page ${page.value})…`;
+  loading.value = true;
+  clearPendingChanges();
+  try {
+    const res = await backendApi.previewTableData(session.value.sessionId, {
+      table: tableRef.value,
+      page: page.value,
+      pageSize: pageSize.value,
+      sort: sort.value,
+      filter: filterGroup.value.rules.length > 0 ? filterGroup.value : null,
+      quickSearch: quickSearch.value.trim() || null,
+    });
+    pageData.value = res;
+    connStore.recordTableColumns(
+      session.value.sessionId,
+      tableRef.value.table,
+      res.columns.map((c) => c.name),
+    );
+  } catch (e) {
+    const err = normalizeAppError(e);
+    toasts.push({ kind: 'error', title: err.message, detail: err.detail });
+  } finally {
+    loading.value = false;
+  }
+}
+
+onMounted(fetchPage);
+
+watch(
+  () => [props.tab.id, page.value, pageSize.value] as const,
+  () => fetchPage(),
+);
+
+function toggleSort(colName: string) {
+  if (!sort.value || sort.value.column !== colName) {
+    sort.value = { column: colName, direction: 'ASC' };
+  } else if (sort.value.direction === 'ASC') {
+    sort.value = { column: colName, direction: 'DESC' };
+  } else {
+    sort.value = null;
+  }
+  fetchPage();
+}
+
+function getEffectiveCellValue(rowIdx: number, colIdx: number): unknown {
+  const colName = pageData.value?.columns[colIdx]?.name;
+  if (colName && editedCells[rowIdx] && colName in editedCells[rowIdx]) {
+    return editedCells[rowIdx][colName];
+  }
+  return pageData.value?.rows[rowIdx]?.[colIdx];
+}
+
+function isCellDirty(rowIdx: number, colIdx: number): boolean {
+  const colName = pageData.value?.columns[colIdx]?.name;
+  return Boolean(colName && editedCells[rowIdx] && colName in editedCells[rowIdx]);
+}
+
+function startCellEdit(rowIdx: number, colIdx: number) {
+  if (session.value?.server.readOnly) {
+    toasts.push({ kind: 'warning', title: 'Connection is in Read-Only mode' });
+    return;
+  }
+  if (!pageData.value?.hasUniqueKey && !allowUnsafeKeylessEdit.value) {
+    toasts.push({
+      kind: 'warning',
+      title: 'Table has no Primary / Unique Key',
+      suggestion: 'Enable "Unlock keyless editing" banner if you want to edit using full-row predicates.',
+    });
+    return;
+  }
+  const current = getEffectiveCellValue(rowIdx, colIdx);
+  editingCell.value = {
+    rowIdx,
+    colIdx,
+    draft: current === null || current === undefined ? '' : typeof current === 'object' ? JSON.stringify(current) : String(current),
+    isNull: current === null || current === undefined,
+  };
+}
+
+function commitCellEdit() {
+  if (!editingCell.value || !pageData.value) return;
+  const { rowIdx, colIdx, draft, isNull } = editingCell.value;
+  const col = pageData.value.columns[colIdx];
+  const orig = pageData.value.rows[rowIdx][colIdx];
+
+  let parsed: unknown = isNull ? null : draft;
+  if (!isNull) {
+    const dt = col.dataType.toUpperCase();
+    if ((dt.includes('INT') || dt.includes('NUMERIC') || dt.includes('FLOAT') || dt.includes('REAL')) && draft.trim() !== '' && !Number.isNaN(Number(draft))) {
+      parsed = Number(draft);
+    } else if (dt === 'BOOL' || dt === 'BOOLEAN') {
+      parsed = draft.toLowerCase() === 'true' || draft === '1';
+    }
+  }
+
+  if (parsed === orig) {
+    if (editedCells[rowIdx]) {
+      delete editedCells[rowIdx][col.name];
+      if (Object.keys(editedCells[rowIdx]).length === 0) delete editedCells[rowIdx];
+    }
+  } else {
+    if (!editedCells[rowIdx]) editedCells[rowIdx] = {};
+    editedCells[rowIdx][col.name] = parsed;
+  }
+  editingCell.value = null;
+}
+
+function addInsertedRow() {
+  if (!pageData.value) return;
+  if (session.value?.server.readOnly) {
+    toasts.push({ kind: 'warning', title: 'Connection is in Read-Only mode' });
+    return;
+  }
+  const blank: Record<string, unknown> = {};
+  pageData.value.columns.forEach((c) => {
+    blank[c.name] = null;
+  });
+  insertedRows.value.push(blank);
+}
+
+function toggleDeleteSelectedRow() {
+  if (selectedRowIdx.value === null) return;
+  const idx = selectedRowIdx.value;
+  deletedRows[idx] = !deletedRows[idx];
+}
+
+function extractRowKeys(rowIdx: number): Record<string, unknown> {
+  const keys: Record<string, unknown> = {};
+  if (!pageData.value) return keys;
+  const pkCols =
+    pageData.value.primaryKeys.length > 0
+      ? pageData.value.primaryKeys
+      : pageData.value.columns.map((c) => c.name);
+
+  pkCols.forEach((pk) => {
+    const cIdx = pageData.value!.columns.findIndex((c) => c.name === pk);
+    if (cIdx !== -1) {
+      keys[pk] = pageData.value!.rows[rowIdx][cIdx];
+    }
+  });
+  return keys;
+}
+
+function buildMutations(): RowMutation[] {
+  const mutations: RowMutation[] = [];
+
+  // Inserts
+  for (const ins of insertedRows.value) {
+    const nonNullEntries = Object.fromEntries(
+      Object.entries(ins).filter(([, v]) => v !== null && v !== ''),
+    );
+    if (Object.keys(nonNullEntries).length > 0) {
+      mutations.push({ kind: 'insert', values: nonNullEntries });
+    }
+  }
+
+  // Updates
+  for (const [rKey, changes] of Object.entries(editedCells)) {
+    const rIdx = Number(rKey);
+    if (deletedRows[rIdx]) continue;
+    mutations.push({
+      kind: 'update',
+      keys: extractRowKeys(rIdx),
+      changes,
+    });
+  }
+
+  // Deletes
+  for (const [rKey, isDel] of Object.entries(deletedRows)) {
+    if (!isDel) continue;
+    mutations.push({
+      kind: 'delete',
+      keys: extractRowKeys(Number(rKey)),
+    });
+  }
+
+  return mutations;
+}
+
+async function previewPendingSql() {
+  if (!session.value) return;
+  previewingSql.value = true;
+  try {
+    const statements = await backendApi.generateTableCrudSql(session.value.sessionId, {
+      table: tableRef.value,
+      mutations: buildMutations(),
+      allowUnsafeWithoutPk: allowUnsafeKeylessEdit.value,
+    });
+    sqlPreviewModal.value = { statements };
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    previewingSql.value = false;
+  }
+}
+
+async function applyPendingChanges() {
+  if (!session.value) return;
+  applyingCrud.value = true;
+  try {
+    const mutations = buildMutations();
+    if (mutations.length === 0) return;
+    await backendApi.applyTableCrud(session.value.sessionId, {
+      table: tableRef.value,
+      mutations,
+      allowUnsafeWithoutPk: allowUnsafeKeylessEdit.value,
+    });
+    sqlPreviewModal.value = null;
+    toasts.push({
+      kind: 'success',
+      title: `Applied ${mutations.length} row change(s) to ${tableRef.value.table}`,
+    });
+    await fetchPage();
+  } catch (e) {
+    const err = normalizeAppError(e);
+    toasts.push({ kind: 'error', title: err.message, detail: err.detail });
+  } finally {
+    applyingCrud.value = false;
+  }
+}
+
+function copySelectedRowAsSql() {
+  if (selectedRowIdx.value === null || !pageData.value) return;
+  const quote = session.value?.capabilities.identifierQuote ?? '`';
+  const text = formatRowsForClipboard(
+    pageData.value.columns,
+    [pageData.value.rows[selectedRowIdx.value]],
+    'sql',
+    tableRef.value.table,
+    quote,
+  );
+  navigator.clipboard.writeText(text);
+  toasts.push({ kind: 'info', title: 'Copied selected row as SQL INSERT' });
+}
+</script>
+
+<template>
+  <div class="h-full flex flex-col bg-white dark:bg-surface-950 text-xs">
+    <!-- Data Browser Toolbar -->
+    <div class="px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-surface-900 flex items-center justify-between gap-2 select-none">
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+          @click="fetchPage"
+        >
+          <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" />
+          Refresh
+        </button>
+
+        <button
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border transition inline-flex items-center gap-1"
+          :class="
+            showFilterBuilder || filterGroup.rules.length > 0
+              ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+              : 'border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+          "
+          @click="showFilterBuilder = !showFilterBuilder"
+        >
+          <Filter class="w-3.5 h-3.5" />
+          Filter
+          <span v-if="filterGroup.rules.length" class="font-bold">({{ filterGroup.rules.length }})</span>
+        </button>
+
+        <div class="relative">
+          <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+          <input
+            v-model="quickSearch"
+            type="text"
+            placeholder="Quick search rows..."
+            class="pl-8 pr-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 w-48 focus:outline-none focus:border-blue-500"
+            @keyup.enter="page = 1; fetchPage()"
+          />
+        </div>
+
+        <div class="h-4 w-px bg-slate-300 dark:bg-slate-700 mx-1" />
+
+        <button
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+          @click="addInsertedRow"
+        >
+          <Plus class="w-3.5 h-3.5 text-emerald-500" />
+          Insert Row
+        </button>
+
+        <button
+          type="button"
+          :disabled="selectedRowIdx === null"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-rose-500/10 text-rose-500 disabled:opacity-40 inline-flex items-center gap-1"
+          @click="toggleDeleteSelectedRow"
+        >
+          <Trash2 class="w-3.5 h-3.5" />
+          Delete Row
+        </button>
+
+        <button
+          v-if="selectedRowIdx !== null"
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+          @click="copySelectedRowAsSql"
+        >
+          Copy INSERT
+        </button>
+      </div>
+
+      <!-- Right Actions: Pending CRUD + Structure + Export -->
+      <div class="flex items-center gap-1.5">
+        <template v-if="pendingMutationsCount > 0">
+          <span class="px-2 py-1 rounded bg-amber-500/15 text-amber-500 font-semibold">
+            {{ pendingMutationsCount }} pending
+          </span>
+          <button
+            type="button"
+            :disabled="previewingSql || applyingCrud"
+            class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 disabled:opacity-55 inline-flex items-center gap-1"
+            @click="previewPendingSql"
+          >
+            <Loader2 v-if="previewingSql" class="w-3.5 h-3.5 animate-spin text-blue-500" />
+            <Code2 v-else class="w-3.5 h-3.5 text-blue-500" />
+            Preview SQL
+          </button>
+          <button
+            type="button"
+            :disabled="applyingCrud"
+            class="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-65 text-white font-semibold inline-flex items-center gap-1"
+            @click="applyPendingChanges"
+          >
+            <Loader2 v-if="applyingCrud" class="w-3.5 h-3.5 animate-spin" />
+            <Check v-else class="w-3.5 h-3.5" />
+            {{ applyingCrud ? 'Applying…' : 'Apply' }}
+          </button>
+          <button
+            type="button"
+            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700"
+            title="Discard Changes"
+            @click="clearPendingChanges"
+          >
+            <RotateCcw class="w-3.5 h-3.5" />
+          </button>
+        </template>
+
+        <button
+          v-if="session"
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+          @click="workspaceStore.openTableStructureTab(session.sessionId, tableRef)"
+        >
+          <Layers class="w-3.5 h-3.5 text-indigo-400" />
+          Structure
+        </button>
+
+        <button
+          v-if="session"
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+          title="Import CSV / XLSX / JSON into this Table"
+          @click="workspaceStore.openImportTab(session.sessionId, { tableRef })"
+        >
+          <Upload class="w-3.5 h-3.5 text-emerald-500" />
+          Import
+        </button>
+        <button
+          v-if="session"
+          type="button"
+          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+          title="Export CSV / XLSX / JSON / ZIP"
+          @click="workspaceStore.openExportTab(session.sessionId, { tableRef })"
+        >
+          <Download class="w-3.5 h-3.5 text-sky-500" />
+          Export
+        </button>
+      </div>
+    </div>
+
+    <!-- Keyless Table Warning Banner (Spec Section 7) -->
+    <div
+      v-if="pageData && !pageData.hasUniqueKey"
+      class="px-3 py-1.5 bg-amber-500/10 border-b border-amber-500/30 text-amber-600 dark:text-amber-300 flex items-center justify-between"
+    >
+      <span class="inline-flex items-center gap-1.5">
+        <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+        This table has no Primary Key or Unique Key. Inline UPDATE/DELETE may match duplicate rows.
+      </span>
+      <label class="inline-flex items-center gap-1.5 cursor-pointer font-medium">
+        <input v-model="allowUnsafeKeylessEdit" type="checkbox" class="rounded" />
+        <span>Unlock keyless editing</span>
+      </label>
+    </div>
+
+    <!-- Visual Filter Builder -->
+    <FilterBuilderBar
+      v-if="showFilterBuilder && session && pageData"
+      v-model="filterGroup"
+      :session-id="session.sessionId"
+      :columns="pageData.columns"
+      @apply="page = 1; fetchPage()"
+      @reset="filterGroup = { logic: 'AND', rules: [] }; page = 1; fetchPage()"
+    />
+
+    <IndeterminateBar :active="loading || applyingCrud" />
+
+    <!-- Data Grid -->
+    <div class="flex-1 min-h-0 overflow-auto relative">
+      <!-- Prominent Loading / Refreshing / Saving Overlay -->
+      <div
+        v-if="loading || applyingCrud"
+        class="sticky top-0 left-0 right-0 z-20 w-full h-full min-h-[240px] bg-white/75 dark:bg-surface-950/75 backdrop-blur-xs flex flex-col items-center justify-center gap-2.5 pointer-events-auto"
+      >
+        <div class="px-4 py-3 rounded-xl border border-blue-500/30 bg-white dark:bg-surface-900 shadow-lg flex items-center gap-3">
+          <Loader2 class="w-5 h-5 animate-spin text-blue-500 shrink-0" />
+          <div class="text-left">
+            <div class="font-semibold text-slate-800 dark:text-slate-100">
+              {{ applyingCrud ? 'Applying row changes to database…' : loadingLabel }}
+            </div>
+            <div v-if="activityStore.primaryElapsedLabel" class="text-[11px] font-mono text-blue-500">
+              Elapsed: {{ activityStore.primaryElapsedLabel }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <table v-if="pageData" class="w-full border-collapse text-left font-mono text-[11px]">
+        <thead class="sticky top-0 z-10 bg-slate-100 dark:bg-surface-850 border-b border-slate-200 dark:border-slate-700 select-none">
+          <tr>
+            <th class="px-2.5 py-1.5 w-10 text-slate-400 font-normal border-r border-slate-200 dark:border-slate-800">#</th>
+            <th
+              v-for="col in pageData.columns"
+              :key="col.name"
+              class="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+              @click="toggleSort(col.name)"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200">
+                  <KeyRound
+                    v-if="pageData.primaryKeys.includes(col.name)"
+                    class="w-3 h-3 text-amber-400"
+                  />
+                  {{ col.name }}
+                </span>
+                <ArrowUp
+                  v-if="sort?.column === col.name && sort.direction === 'ASC'"
+                  class="w-3 h-3 text-blue-500"
+                />
+                <ArrowDown
+                  v-else-if="sort?.column === col.name && sort.direction === 'DESC'"
+                  class="w-3 h-3 text-blue-500"
+                />
+              </div>
+              <div class="text-[9px] font-normal text-slate-400">{{ col.dataType }}</div>
+            </th>
+          </tr>
+        </thead>
+
+        <tbody>
+          <!-- New Inserted Rows -->
+          <tr
+            v-for="(newRow, insIdx) in insertedRows"
+            :key="`ins-${insIdx}`"
+            class="bg-emerald-500/10 border-b border-emerald-500/30"
+          >
+            <td class="px-2.5 py-1 text-emerald-500 font-bold border-r border-emerald-500/20">+</td>
+            <td
+              v-for="col in pageData.columns"
+              :key="col.name"
+              class="px-2 py-1 border-r border-emerald-500/20"
+            >
+              <input
+                v-model="newRow[col.name]"
+                type="text"
+                placeholder="NULL / default"
+                class="w-full bg-white dark:bg-surface-900 rounded border border-emerald-500/40 px-1.5 py-0.5 focus:outline-none"
+              />
+            </td>
+          </tr>
+
+          <!-- Existing Page Rows -->
+          <tr
+            v-for="(row, rIdx) in pageData.rows"
+            :key="rIdx"
+            class="border-b border-slate-100 dark:border-slate-800/70 transition-colors"
+            :class="[
+              deletedRows[rIdx]
+                ? 'bg-rose-500/15 line-through opacity-60'
+                : selectedRowIdx === rIdx
+                ? 'bg-blue-500/15'
+                : 'hover:bg-slate-50 dark:hover:bg-surface-900/60',
+            ]"
+            @click="selectedRowIdx = rIdx"
+          >
+            <td class="px-2.5 py-1 text-slate-400 border-r border-slate-100 dark:border-slate-800/70">
+              {{ (page - 1) * pageSize + rIdx + 1 }}
+            </td>
+            <td
+              v-for="(_cell, cIdx) in row"
+              :key="cIdx"
+              class="px-3 py-1 border-r border-slate-100 dark:border-slate-800/70 max-w-xs truncate"
+              :class="isCellDirty(rIdx, cIdx) ? 'bg-amber-500/20 font-semibold' : ''"
+              @dblclick="startCellEdit(rIdx, cIdx)"
+            >
+              <!-- Inline Editor -->
+              <div
+                v-if="editingCell && editingCell.rowIdx === rIdx && editingCell.colIdx === cIdx"
+                class="flex items-center gap-1"
+                @click.stop
+              >
+                <input
+                  v-model="editingCell.draft"
+                  :disabled="editingCell.isNull"
+                  type="text"
+                  autofocus
+                  class="w-full rounded border border-blue-500 bg-white dark:bg-surface-900 px-1.5 py-0.5 focus:outline-none"
+                  @keyup.enter="commitCellEdit"
+                  @keyup.esc="editingCell = null"
+                />
+                <label class="inline-flex items-center gap-0.5 text-[10px] text-slate-400 shrink-0">
+                  <input v-model="editingCell.isNull" type="checkbox" />
+                  NULL
+                </label>
+                <button
+                  type="button"
+                  class="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px]"
+                  @click="commitCellEdit"
+                >
+                  OK
+                </button>
+              </div>
+
+              <!-- Read Display -->
+              <template v-else>
+                <span
+                  v-if="getEffectiveCellValue(rIdx, cIdx) === null || getEffectiveCellValue(rIdx, cIdx) === undefined"
+                  class="px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-400 italic text-[10px]"
+                >NULL</span>
+                <span v-else>
+                  {{
+                    typeof getEffectiveCellValue(rIdx, cIdx) === 'object'
+                      ? JSON.stringify(getEffectiveCellValue(rIdx, cIdx))
+                      : String(getEffectiveCellValue(rIdx, cIdx))
+                  }}
+                </span>
+              </template>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Pagination Footer -->
+    <div
+      v-if="pageData"
+      class="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-surface-900 flex items-center justify-between text-[11px] text-slate-500 select-none"
+    >
+      <div class="flex items-center gap-3">
+        <span>Total rows: <strong>{{ pageData.totalRows ?? pageData.rows.length }}</strong></span>
+        <span>Fetched in {{ pageData.durationMs }} ms</span>
+        <span class="font-mono truncate max-w-md opacity-75">{{ pageData.executedSql }}</span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <select
+          v-model.number="pageSize"
+          class="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2 py-0.5"
+        >
+          <option :value="50">50 / page</option>
+          <option :value="100">100 / page</option>
+          <option :value="250">250 / page</option>
+          <option :value="500">500 / page</option>
+        </select>
+
+        <button
+          type="button"
+          :disabled="page <= 1"
+          class="p-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+          @click="page--"
+        >
+          <ChevronLeft class="w-3.5 h-3.5" />
+        </button>
+        <span>Page {{ page }} / {{ totalPages }}</span>
+        <button
+          type="button"
+          :disabled="page >= totalPages"
+          class="p-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+          @click="page++"
+        >
+          <ChevronRight class="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+
+    <!-- CRUD SQL Preview Modal -->
+    <div
+      v-if="sqlPreviewModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+    >
+      <div class="w-full max-w-2xl rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 p-5 space-y-4 shadow-2xl">
+        <h3 class="text-sm font-semibold">Generated CRUD SQL Preview</h3>
+        <pre class="p-3 rounded-lg bg-slate-950 text-emerald-300 font-mono text-[11px] max-h-72 overflow-auto">{{ sqlPreviewModal.statements.join('\n') }}</pre>
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+            @click="sqlPreviewModal = null"
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+            @click="applyPendingChanges"
+          >
+            Execute Changes
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

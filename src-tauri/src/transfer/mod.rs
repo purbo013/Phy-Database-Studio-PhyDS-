@@ -1,0 +1,1035 @@
+//! Cross-engine data transfer & explicit type mapping (Spec Section 12).
+//!
+//! Design rules (per spec):
+//! * Every type conversion is explicit and surfaced as a warning in the preview; nothing is
+//!   silently widened/narrowed.
+//! * Binary columns are **not** transferred: drivers expose only a 64-byte hex preview of BLOB
+//!   values, so copying them would silently corrupt data. They are created as nullable columns
+//!   and filled with `NULL`, with a prominent warning.
+//! * Destructive options (drop / truncate target) require `confirmed_destructive`.
+//! * Nothing runs against a read-only target profile.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::connection::ManagedSession;
+use crate::error::{AppError, AppResult, ErrorCategory};
+use crate::models::{
+    ColumnInfo, DataPreviewRequest, DataTransferMode, DataTransferRequest, DataTransferResult,
+    DataTransferTableSpec, DatabaseEngine, QueryOptions, SortSpec, TableRef, TableTransferLog,
+    TableTransferPlan, TransferPreviewRequest, TransferPreviewResult, TypeMappingPreviewItem,
+};
+use crate::query::{qualified_table_name, quote_ident};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    SmallInt,
+    Int,
+    BigInt,
+    Bool,
+    Decimal(u32, u32),
+    Float,
+    Double,
+    Char(u32),
+    Varchar(u32),
+    Text,
+    Blob,
+    Date,
+    Time,
+    DateTime,
+    TimestampTz,
+    Json,
+    Uuid,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedCol {
+    pub name: String,
+    pub ty: String,
+    pub nullable: bool,
+    pub auto_inc: bool,
+    pub primary_key: bool,
+    pub kind: Kind,
+}
+
+fn family(e: DatabaseEngine) -> u8 {
+    match e {
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => 0,
+        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => 1,
+        DatabaseEngine::Sqlite => 2,
+        DatabaseEngine::Mssql => 3,
+    }
+}
+
+/// Classifies a source column into an engine-neutral [`Kind`] plus warnings.
+pub fn classify(col: &ColumnInfo, src: DatabaseEngine) -> (Kind, Vec<String>) {
+    let mut w = Vec::new();
+    let raw = col.data_type.trim().to_lowercase();
+    let dt = raw.split('(').next().unwrap_or("").trim().to_string();
+    let ct = col.column_type.to_lowercase();
+    let unsigned = ct.contains("unsigned");
+    let len = col
+        .character_max_length
+        .filter(|l| *l > 0)
+        .map(|l| l as u32);
+
+    let kind = match dt.as_str() {
+        "tinyint" if ct.starts_with("tinyint(1)") => {
+            w.push("tinyint(1) is interpreted as BOOLEAN.".to_string());
+            Kind::Bool
+        }
+        "tinyint" | "year" => Kind::SmallInt,
+        "smallint" | "int2" => {
+            if unsigned {
+                w.push("UNSIGNED SMALLINT widened to INT.".into());
+                Kind::Int
+            } else {
+                Kind::SmallInt
+            }
+        }
+        "int" | "integer" | "int4" | "mediumint" | "serial" => {
+            if src == DatabaseEngine::Sqlite {
+                Kind::BigInt
+            } else if unsigned {
+                w.push("UNSIGNED INT widened to BIGINT.".into());
+                Kind::BigInt
+            } else {
+                Kind::Int
+            }
+        }
+        "bigint" | "int8" | "bigserial" => {
+            if unsigned {
+                w.push("UNSIGNED BIGINT mapped to DECIMAL(20,0).".into());
+                Kind::Decimal(20, 0)
+            } else {
+                Kind::BigInt
+            }
+        }
+        "bit" | "bool" | "boolean" => Kind::Bool,
+        "decimal" | "numeric" | "number" | "money" | "smallmoney" => {
+            match (col.numeric_precision, col.numeric_scale) {
+                (Some(p), s) if p > 0 => Kind::Decimal(p as u32, s.unwrap_or(0).max(0) as u32),
+                _ => {
+                    w.push("Unconstrained numeric mapped to DECIMAL(38,10); verify precision.".into());
+                    Kind::Decimal(38, 10)
+                }
+            }
+        }
+        "float" if col.numeric_precision == Some(53) => Kind::Double,
+        "float" | "real" | "float4" => Kind::Float,
+        "double" | "double precision" | "float8" => Kind::Double,
+        "varchar" | "nvarchar" | "character varying" | "varying character" | "string" | "varchar2"
+        | "nvarchar2" => match len {
+            Some(l) if l <= 65_535 => Kind::Varchar(l),
+            _ => Kind::Text,
+        },
+        "char" | "nchar" | "character" | "bpchar" => Kind::Char(len.unwrap_or(1)),
+        "text" | "tinytext" | "mediumtext" | "longtext" | "ntext" | "clob" | "citext" | "name" => {
+            Kind::Text
+        }
+        "blob" | "tinyblob" | "mediumblob" | "longblob" | "bytea" | "binary" | "varbinary"
+        | "image" | "bytes" => {
+            w.push(
+                "Binary data cannot be transferred losslessly; column is created nullable and filled with NULL."
+                    .into(),
+            );
+            Kind::Blob
+        }
+        "date" => Kind::Date,
+        "time" | "time without time zone" => Kind::Time,
+        "datetime" | "datetime2" | "smalldatetime" | "timestamp" | "timestamp without time zone" => {
+            Kind::DateTime
+        }
+        "timestamptz" | "timestamp with time zone" | "datetimeoffset" | "timetz" => {
+            Kind::TimestampTz
+        }
+        "json" | "jsonb" => Kind::Json,
+        "uuid" | "uniqueidentifier" => Kind::Uuid,
+        "enum" | "set" => {
+            w.push(format!("{} has no direct equivalent; mapped to text.", dt.to_uppercase()));
+            Kind::Text
+        }
+        "" => {
+            w.push("Column has no declared type; mapped to text.".into());
+            Kind::Text
+        }
+        other => {
+            w.push(format!(
+                "Unrecognized source type '{}' mapped to text; verify values.",
+                other.to_uppercase()
+            ));
+            Kind::Text
+        }
+    };
+    (kind, w)
+}
+
+/// Renders a neutral [`Kind`] as a concrete type for the target engine.
+pub fn render_type(kind: &Kind, tgt: DatabaseEngine, w: &mut Vec<String>) -> String {
+    let clamp_dec = |p: u32, s: u32, max_p: u32, w: &mut Vec<String>| -> (u32, u32) {
+        let mut p2 = p.clamp(1, max_p);
+        if p2 != p {
+            w.push(format!("Precision {} exceeds target maximum {}; clamped.", p, max_p));
+        }
+        let s2 = s.min(p2);
+        if s2 != s {
+            w.push(format!("Scale {} clamped to {}.", s, s2));
+        }
+        if p2 < s2 {
+            p2 = s2;
+        }
+        (p2, s2)
+    };
+
+    match family(tgt) {
+        0 => match kind {
+            Kind::SmallInt => "SMALLINT".into(),
+            Kind::Int => "INT".into(),
+            Kind::BigInt => "BIGINT".into(),
+            Kind::Bool => "TINYINT(1)".into(),
+            Kind::Decimal(p, s) => {
+                let (p, s) = clamp_dec(*p, (*s).min(30), 65, w);
+                format!("DECIMAL({},{})", p, s)
+            }
+            Kind::Float => "FLOAT".into(),
+            Kind::Double => "DOUBLE".into(),
+            Kind::Char(n) if *n <= 255 => format!("CHAR({})", n),
+            Kind::Char(n) | Kind::Varchar(n) if *n <= 16_000 => format!("VARCHAR({})", n),
+            Kind::Char(_) | Kind::Varchar(_) | Kind::Text => "LONGTEXT".into(),
+            Kind::Blob => "LONGBLOB".into(),
+            Kind::Date => "DATE".into(),
+            Kind::Time => "TIME(6)".into(),
+            Kind::DateTime => "DATETIME(6)".into(),
+            Kind::TimestampTz => {
+                w.push("Time zone offset is dropped (DATETIME has no zone).".into());
+                "DATETIME(6)".into()
+            }
+            Kind::Json => "JSON".into(),
+            Kind::Uuid => "CHAR(36)".into(),
+        },
+        1 => match kind {
+            Kind::SmallInt => "SMALLINT".into(),
+            Kind::Int => "INTEGER".into(),
+            Kind::BigInt => "BIGINT".into(),
+            Kind::Bool => "BOOLEAN".into(),
+            Kind::Decimal(p, s) => {
+                let (p, s) = clamp_dec(*p, *s, 1000, w);
+                format!("NUMERIC({},{})", p, s)
+            }
+            Kind::Float => "REAL".into(),
+            Kind::Double => "DOUBLE PRECISION".into(),
+            Kind::Char(n) => format!("CHAR({})", n),
+            Kind::Varchar(n) => format!("VARCHAR({})", n),
+            Kind::Text => "TEXT".into(),
+            Kind::Blob => "BYTEA".into(),
+            Kind::Date => "DATE".into(),
+            Kind::Time => "TIME".into(),
+            Kind::DateTime => "TIMESTAMP".into(),
+            Kind::TimestampTz => "TIMESTAMPTZ".into(),
+            Kind::Json => "JSONB".into(),
+            Kind::Uuid => "UUID".into(),
+        },
+        2 => match kind {
+            Kind::SmallInt | Kind::Int | Kind::BigInt | Kind::Bool => "INTEGER".into(),
+            Kind::Decimal(..) => {
+                w.push("SQLite NUMERIC has no fixed precision; large decimals may lose exactness.".into());
+                "NUMERIC".into()
+            }
+            Kind::Float | Kind::Double => "REAL".into(),
+            Kind::Char(_) | Kind::Varchar(_) | Kind::Text | Kind::Json | Kind::Uuid => "TEXT".into(),
+            Kind::Blob => "BLOB".into(),
+            Kind::Date | Kind::Time | Kind::DateTime | Kind::TimestampTz => {
+                w.push("Date/time values are stored as ISO-8601 TEXT in SQLite.".into());
+                "TEXT".into()
+            }
+        },
+        _ => match kind {
+            Kind::SmallInt => "SMALLINT".into(),
+            Kind::Int => "INT".into(),
+            Kind::BigInt => "BIGINT".into(),
+            Kind::Bool => "BIT".into(),
+            Kind::Decimal(p, s) => {
+                let (p, s) = clamp_dec(*p, *s, 38, w);
+                format!("DECIMAL({},{})", p, s)
+            }
+            Kind::Float => "REAL".into(),
+            Kind::Double => "FLOAT".into(),
+            Kind::Char(n) if *n <= 4000 => format!("NCHAR({})", n),
+            Kind::Char(n) | Kind::Varchar(n) if *n <= 4000 => format!("NVARCHAR({})", n),
+            Kind::Char(_) | Kind::Varchar(_) | Kind::Text => "NVARCHAR(MAX)".into(),
+            Kind::Blob => "VARBINARY(MAX)".into(),
+            Kind::Date => "DATE".into(),
+            Kind::Time => "TIME".into(),
+            Kind::DateTime => "DATETIME2".into(),
+            Kind::TimestampTz => "DATETIMEOFFSET".into(),
+            Kind::Json => {
+                w.push("JSON is stored as NVARCHAR(MAX) (no native JSON type).".into());
+                "NVARCHAR(MAX)".into()
+            }
+            Kind::Uuid => "UNIQUEIDENTIFIER".into(),
+        },
+    }
+}
+
+fn is_integer_type(ty: &str) -> bool {
+    matches!(ty, "SMALLINT" | "INT" | "INTEGER" | "BIGINT")
+}
+
+/// Maps one source column onto the target engine.
+pub fn map_column(
+    col: &ColumnInfo,
+    src: DatabaseEngine,
+    tgt: DatabaseEngine,
+    override_type: Option<&str>,
+) -> (PlannedCol, Vec<String>) {
+    let (kind, mut warnings) = classify(col, src);
+    let mut ty;
+
+    if let Some(o) = override_type.map(str::trim).filter(|s| !s.is_empty()) {
+        ty = o.to_string();
+        warnings.retain(|w| w.starts_with("Binary"));
+        warnings.push(format!("Target type manually overridden to {}.", o));
+    } else if family(src) == family(tgt) && kind != Kind::Blob {
+        ty = col.column_type.clone();
+        warnings.clear();
+    } else {
+        let mut extra = Vec::new();
+        ty = render_type(&kind, tgt, &mut extra);
+        // Key columns cannot be unbounded text on MySQL / SQL Server.
+        if col.is_primary_key && matches!(kind, Kind::Text | Kind::Json) {
+            match family(tgt) {
+                0 => {
+                    ty = "VARCHAR(255)".into();
+                    extra.push("Primary-key text column limited to VARCHAR(255).".into());
+                }
+                3 => {
+                    ty = "NVARCHAR(450)".into();
+                    extra.push("Primary-key text column limited to NVARCHAR(450).".into());
+                }
+                _ => {}
+            }
+        }
+        warnings.extend(extra);
+    }
+
+    let is_blob = kind == Kind::Blob;
+    (
+        PlannedCol {
+            name: col.name.clone(),
+            ty,
+            nullable: col.is_nullable || is_blob,
+            auto_inc: col.is_auto_increment && !is_blob,
+            primary_key: col.is_primary_key,
+            kind,
+        },
+        warnings,
+    )
+}
+
+/// Builds a `CREATE TABLE` statement in the target dialect.
+pub fn build_create_table(
+    tgt: DatabaseEngine,
+    fq_name: &str,
+    cols: &[PlannedCol],
+    pks: &[String],
+) -> String {
+    let sqlite_inline_pk = tgt == DatabaseEngine::Sqlite
+        && pks.len() == 1
+        && cols
+            .iter()
+            .any(|c| c.name == pks[0] && c.auto_inc && is_integer_type(&c.ty.to_uppercase()));
+
+    let mut lines = Vec::with_capacity(cols.len() + 1);
+    for c in cols {
+        let q = quote_ident(&c.name, tgt);
+        let not_null = !c.nullable || c.primary_key;
+        let ty_upper = c.ty.to_uppercase();
+        let mut def = match family(tgt) {
+            0 => {
+                let mut d = format!("{} {}", q, c.ty);
+                d.push_str(if not_null { " NOT NULL" } else { " NULL" });
+                if c.auto_inc {
+                    d.push_str(" AUTO_INCREMENT");
+                }
+                d
+            }
+            1 => {
+                if c.auto_inc && is_integer_type(&ty_upper) {
+                    format!("{} {} GENERATED BY DEFAULT AS IDENTITY", q, c.ty)
+                } else {
+                    let mut d = format!("{} {}", q, c.ty);
+                    if not_null {
+                        d.push_str(" NOT NULL");
+                    }
+                    d
+                }
+            }
+            2 => {
+                if sqlite_inline_pk && c.name == pks[0] {
+                    format!("{} INTEGER PRIMARY KEY AUTOINCREMENT", q)
+                } else {
+                    let mut d = format!("{} {}", q, c.ty);
+                    if not_null {
+                        d.push_str(" NOT NULL");
+                    }
+                    d
+                }
+            }
+            _ => {
+                let mut d = format!("{} {}", q, c.ty);
+                if c.auto_inc && is_integer_type(&ty_upper) {
+                    d.push_str(" IDENTITY(1,1)");
+                }
+                d.push_str(if not_null { " NOT NULL" } else { " NULL" });
+                d
+            }
+        };
+        def.insert_str(0, "  ");
+        lines.push(def);
+    }
+    if !pks.is_empty() && !sqlite_inline_pk {
+        let list: Vec<String> = pks.iter().map(|p| quote_ident(p, tgt)).collect();
+        lines.push(format!("  PRIMARY KEY ({})", list.join(", ")));
+    }
+    format!("CREATE TABLE {} (\n{}\n);", fq_name, lines.join(",\n"))
+}
+
+fn bool_lit(engine: DatabaseEngine, b: bool) -> String {
+    match engine {
+        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => {
+            if b { "TRUE" } else { "FALSE" }.to_string()
+        }
+        _ => if b { "1" } else { "0" }.to_string(),
+    }
+}
+
+fn quote_string(engine: DatabaseEngine, s: &str) -> String {
+    let esc = if matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb) {
+        s.replace('\\', "\\\\").replace('\'', "''")
+    } else {
+        s.replace('\'', "''")
+    };
+    if engine == DatabaseEngine::Mssql {
+        format!("N'{}'", esc)
+    } else {
+        format!("'{}'", esc)
+    }
+}
+
+/// Renders a JSON cell as a literal in the target dialect.
+pub fn sql_literal(engine: DatabaseEngine, v: &Value, as_bool: bool) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => bool_lit(engine, *b),
+        Value::Number(n) => {
+            if as_bool {
+                if let Some(i) = n.as_i64() {
+                    return bool_lit(engine, i != 0);
+                }
+            }
+            n.to_string()
+        }
+        Value::String(s) => {
+            if as_bool {
+                match s.to_lowercase().as_str() {
+                    "1" | "true" | "t" => return bool_lit(engine, true),
+                    "0" | "false" | "f" => return bool_lit(engine, false),
+                    _ => {}
+                }
+            }
+            quote_string(engine, s)
+        }
+        other => quote_string(engine, &other.to_string()),
+    }
+}
+
+fn drop_table_sql(engine: DatabaseEngine, fq: &str) -> String {
+    if engine == DatabaseEngine::Mssql {
+        format!("IF OBJECT_ID(N'{}', N'U') IS NOT NULL DROP TABLE {};", fq.replace('\'', "''"), fq)
+    } else {
+        format!("DROP TABLE IF EXISTS {};", fq)
+    }
+}
+
+fn clear_table_sql(engine: DatabaseEngine, fq: &str) -> String {
+    if engine == DatabaseEngine::Sqlite {
+        format!("DELETE FROM {};", fq)
+    } else {
+        format!("TRUNCATE TABLE {};", fq)
+    }
+}
+
+struct TablePlan {
+    plan: TableTransferPlan,
+    cols: Vec<PlannedCol>,
+    source_structure: crate::models::TableStructure,
+    target_ref: TableRef,
+}
+
+async fn plan_table(
+    src: &ManagedSession,
+    tgt: &ManagedSession,
+    spec: &DataTransferTableSpec,
+    src_db: &Option<String>,
+    src_schema: &Option<String>,
+    tgt_db: &Option<String>,
+    tgt_schema: &Option<String>,
+    estimates: &HashMap<String, u64>,
+) -> AppResult<TablePlan> {
+    let src_engine = src.profile.engine;
+    let tgt_engine = tgt.profile.engine;
+    let src_ref = TableRef {
+        database: src_db.clone(),
+        schema: src_schema.clone(),
+        table: spec.source_table.clone(),
+    };
+    let structure = src.driver_session.get_table_structure(&src_ref).await?;
+    let target_ref = TableRef {
+        database: tgt_db.clone(),
+        schema: tgt_schema.clone(),
+        table: spec.target_table.trim().to_string(),
+    };
+    if target_ref.table.is_empty() {
+        return Err(AppError::validation("Target table name cannot be empty."));
+    }
+
+    let mut cols = Vec::with_capacity(structure.columns.len());
+    let mut items = Vec::with_capacity(structure.columns.len());
+    let mut warnings = Vec::new();
+    for c in &structure.columns {
+        let (pc, ws) = map_column(
+            c,
+            src_engine,
+            tgt_engine,
+            spec.column_overrides.get(&c.name).map(|s| s.as_str()),
+        );
+        items.push(TypeMappingPreviewItem {
+            column_name: c.name.clone(),
+            source_type: c.column_type.clone(),
+            target_type: pc.ty.clone(),
+            nullable: pc.nullable,
+            primary_key: pc.primary_key,
+            warning: if ws.is_empty() { None } else { Some(ws.join(" ")) },
+        });
+        for w in &ws {
+            warnings.push(format!("{}: {}", c.name, w));
+        }
+        cols.push(pc);
+    }
+
+    if structure.primary_key_columns.is_empty() {
+        warnings.push(
+            "Source table has no primary key; rows are paged without a unique ordering. Run on quiescent data."
+                .into(),
+        );
+    } else if structure.primary_key_columns.len() > 1 && src_engine != DatabaseEngine::Mssql {
+        warnings.push(
+            "Composite primary key: pagination is not strictly ordered. Run on quiescent data.".into(),
+        );
+    }
+    if structure.columns.iter().any(|c| c.default_value.is_some()) {
+        warnings.push("Column DEFAULT expressions are not transferred.".into());
+    }
+    if cols.iter().any(|c| c.auto_inc)
+        && matches!(
+            family(tgt_engine),
+            1 | 3
+        )
+    {
+        warnings.push(
+            "Identity/sequence counters on the target are not re-seeded after load.".into(),
+        );
+    }
+    if family(src_engine) != family(tgt_engine) {
+        warnings.push(
+            "Indexes, foreign keys, unique and check constraints are not recreated (primary key only).".into(),
+        );
+    }
+
+    let fq = qualified_table_name(&target_ref, tgt_engine);
+    let ddl = build_create_table(tgt_engine, &fq, &cols, &structure.primary_key_columns);
+
+    Ok(TablePlan {
+        plan: TableTransferPlan {
+            source_table: spec.source_table.clone(),
+            target_table: target_ref.table.clone(),
+            estimated_rows: estimates.get(&spec.source_table).copied(),
+            columns: items,
+            generated_create_ddl: ddl,
+            warnings,
+        },
+        cols,
+        source_structure: structure,
+        target_ref,
+    })
+}
+
+async fn row_estimates(
+    src: &ManagedSession,
+    db: &Option<String>,
+    schema: &Option<String>,
+) -> HashMap<String, u64> {
+    match src
+        .driver_session
+        .list_objects(db.as_deref(), schema.as_deref())
+        .await
+    {
+        Ok(o) => o
+            .tables
+            .into_iter()
+            .filter_map(|t| t.row_estimate.filter(|r| *r >= 0).map(|r| (t.name, r as u64)))
+            .collect(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Dry-run: previews type mapping, DDL, and warnings without touching the target.
+pub async fn preview_transfer(
+    src: &ManagedSession,
+    tgt: &ManagedSession,
+    req: &TransferPreviewRequest,
+) -> AppResult<TransferPreviewResult> {
+    if req.tables.is_empty() {
+        return Err(AppError::validation("Select at least one table to transfer."));
+    }
+    let estimates = row_estimates(src, &req.source_database, &req.source_schema).await;
+    let mut plans = Vec::with_capacity(req.tables.len());
+    let mut total_warnings = 0usize;
+    for t in &req.tables {
+        let spec = DataTransferTableSpec {
+            source_table: t.clone(),
+            target_table: t.clone(),
+            column_overrides: HashMap::new(),
+        };
+        let tp = plan_table(
+            src,
+            tgt,
+            &spec,
+            &req.source_database,
+            &req.source_schema,
+            &req.target_database,
+            &req.target_schema,
+            &estimates,
+        )
+        .await?;
+        total_warnings += tp.plan.warnings.len();
+        plans.push(tp.plan);
+    }
+    Ok(TransferPreviewResult {
+        source_engine: src.profile.engine,
+        target_engine: tgt.profile.engine,
+        plans,
+        total_warnings,
+    })
+}
+
+fn target_opts(db: &Option<String>) -> QueryOptions {
+    QueryOptions {
+        database: db.clone(),
+        limit: None,
+        timeout_secs: Some(300),
+        confirmed_destructive: true,
+        explain: false,
+        explain_analyze: false,
+    }
+}
+
+const MAX_ROWS_PER_INSERT: usize = 500;
+
+async fn transfer_one(
+    src: &ManagedSession,
+    tgt: &ManagedSession,
+    req: &DataTransferRequest,
+    spec: &DataTransferTableSpec,
+    estimates: &HashMap<String, u64>,
+    cancel: &CancellationToken,
+    log: &mut TableTransferLog,
+) -> AppResult<()> {
+    let tgt_engine = tgt.profile.engine;
+    let tp = plan_table(
+        src,
+        tgt,
+        spec,
+        &req.source_database,
+        &req.source_schema,
+        &req.target_database,
+        &req.target_schema,
+        estimates,
+    )
+    .await?;
+    let fq = qualified_table_name(&tp.target_ref, tgt_engine);
+    let opts = target_opts(&req.target_database);
+
+    let mut exists = tgt
+        .driver_session
+        .get_table_structure(&tp.target_ref)
+        .await
+        .map(|s| !s.columns.is_empty())
+        .unwrap_or(false);
+
+    if req.mode != DataTransferMode::DataOnly {
+        if exists && req.drop_target_first {
+            tgt.driver_session
+                .execute_query(&drop_table_sql(tgt_engine, &fq), &opts, cancel.clone())
+                .await?;
+            exists = false;
+        }
+        if exists && req.mode == DataTransferMode::SchemaOnly {
+            return Err(AppError::validation(format!(
+                "Target table '{}' already exists. Enable 'drop target first' to recreate it.",
+                tp.target_ref.table
+            )));
+        }
+    }
+    if !exists && (req.mode != DataTransferMode::DataOnly || req.create_target_if_missing) {
+        tgt.driver_session
+            .execute_query(&tp.plan.generated_create_ddl, &opts, cancel.clone())
+            .await?;
+        log.schema_created = true;
+        exists = true;
+    }
+    if !exists {
+        return Err(AppError::validation(format!(
+            "Target table '{}' does not exist. Enable 'create target table' or choose Schema + Data.",
+            tp.target_ref.table
+        )));
+    }
+    if req.mode == DataTransferMode::SchemaOnly {
+        return Ok(());
+    }
+
+    if req.truncate_target_first {
+        tgt.driver_session
+            .execute_query(&clear_table_sql(tgt_engine, &fq), &opts, cancel.clone())
+            .await?;
+    }
+
+    // Transfer-eligible columns (binary columns are intentionally excluded -> NULL).
+    let transferable: Vec<&PlannedCol> = tp.cols.iter().filter(|c| c.kind != Kind::Blob).collect();
+    if transferable.is_empty() {
+        return Err(AppError::validation("No transferable columns in this table."));
+    }
+    let col_list = transferable
+        .iter()
+        .map(|c| quote_ident(&c.name, tgt_engine))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let has_identity = tgt_engine == DatabaseEngine::Mssql && transferable.iter().any(|c| c.auto_inc);
+
+    let page_size = req.batch_size.clamp(100, 5000);
+    let sort = if tp.source_structure.primary_key_columns.len() == 1 {
+        Some(SortSpec {
+            column: tp.source_structure.primary_key_columns[0].clone(),
+            direction: "ASC".into(),
+        })
+    } else {
+        None
+    };
+    let src_ref = tp.source_structure.table.clone();
+
+    let mut page_no = 1u32;
+    loop {
+        if cancel.is_cancelled() {
+            log.status = "cancelled".into();
+            return Ok(());
+        }
+        let page = src
+            .driver_session
+            .preview_table_data(&DataPreviewRequest {
+                table: src_ref.clone(),
+                page: page_no,
+                page_size,
+                sort: sort.clone(),
+                filter: None,
+                quick_search: None,
+            })
+            .await?;
+        let idx: Vec<usize> = transferable
+            .iter()
+            .map(|c| {
+                page.columns
+                    .iter()
+                    .position(|m| m.name == c.name)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            ErrorCategory::InternalError,
+                            format!("Column '{}' missing from source result.", c.name),
+                        )
+                    })
+            })
+            .collect::<AppResult<_>>()?;
+
+        let fetched = page.rows.len();
+        for chunk in page.rows.chunks(MAX_ROWS_PER_INSERT) {
+            if cancel.is_cancelled() {
+                log.status = "cancelled".into();
+                return Ok(());
+            }
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|row| {
+                    let cells: Vec<String> = transferable
+                        .iter()
+                        .zip(&idx)
+                        .map(|(c, i)| {
+                            sql_literal(
+                                tgt_engine,
+                                row.get(*i).unwrap_or(&Value::Null),
+                                c.kind == Kind::Bool,
+                            )
+                        })
+                        .collect();
+                    format!("({})", cells.join(", "))
+                })
+                .collect();
+            let insert = format!("INSERT INTO {} ({}) VALUES {};", fq, col_list, values.join(", "));
+            let script = if has_identity {
+                format!(
+                    "SET IDENTITY_INSERT {fq} ON; {insert} SET IDENTITY_INSERT {fq} OFF;",
+                    fq = fq,
+                    insert = insert
+                )
+            } else {
+                insert
+            };
+
+            match tgt
+                .driver_session
+                .execute_query(&script, &opts, cancel.clone())
+                .await
+            {
+                Ok(_) => log.rows_transferred += chunk.len() as u64,
+                Err(e) => {
+                    if has_identity {
+                        let _ = tgt
+                            .driver_session
+                            .execute_query(
+                                &format!("SET IDENTITY_INSERT {} OFF;", fq),
+                                &opts,
+                                CancellationToken::new(),
+                            )
+                            .await;
+                    }
+                    if e.category == ErrorCategory::QueryCancelled {
+                        log.status = "cancelled".into();
+                        return Ok(());
+                    }
+                    log.batches_failed += 1;
+                    if log.errors.len() < 20 {
+                        log.errors.push(format!(
+                            "Page {} batch failed ({} rows): {}",
+                            page_no,
+                            chunk.len(),
+                            e.message
+                        ));
+                    }
+                    if !req.continue_on_error {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        if (fetched as u32) < page_size {
+            break;
+        }
+        page_no += 1;
+    }
+    Ok(())
+}
+
+/// Runs the transfer for every requested table, honouring cancellation between batches.
+pub async fn execute_transfer(
+    src: &ManagedSession,
+    tgt: &ManagedSession,
+    req: &DataTransferRequest,
+    job_id: &str,
+    cancel: CancellationToken,
+) -> AppResult<DataTransferResult> {
+    if tgt.profile.read_only {
+        return Err(AppError::new(
+            ErrorCategory::ReadOnlyViolation,
+            "The target connection is Read-Only; transfers are blocked.",
+        ));
+    }
+    if req.tables.is_empty() {
+        return Err(AppError::validation("Select at least one table to transfer."));
+    }
+    if (req.drop_target_first || req.truncate_target_first) && !req.confirmed_destructive {
+        return Err(AppError::validation(
+            "Dropping or truncating target tables requires explicit confirmation.",
+        ));
+    }
+
+    let started = Instant::now();
+    let estimates = row_estimates(src, &req.source_database, &req.source_schema).await;
+    let mut logs = Vec::with_capacity(req.tables.len());
+    let mut cancelled = false;
+
+    for spec in &req.tables {
+        let t0 = Instant::now();
+        let mut log = TableTransferLog {
+            source_table: spec.source_table.clone(),
+            target_table: spec.target_table.clone(),
+            status: "succeeded".into(),
+            schema_created: false,
+            rows_transferred: 0,
+            batches_failed: 0,
+            duration_ms: 0,
+            errors: Vec::new(),
+        };
+
+        if cancel.is_cancelled() {
+            log.status = "cancelled".into();
+            log.duration_ms = 0;
+            logs.push(log);
+            cancelled = true;
+            continue;
+        }
+
+        match transfer_one(src, tgt, req, spec, &estimates, &cancel, &mut log).await {
+            Ok(()) => {
+                if log.status == "cancelled" {
+                    cancelled = true;
+                } else if log.batches_failed > 0 {
+                    log.status = "partial".into();
+                }
+            }
+            Err(e) => {
+                log.status = if log.rows_transferred > 0 { "partial" } else { "failed" }.into();
+                log.errors.push(e.message.clone());
+            }
+        }
+        log.duration_ms = t0.elapsed().as_millis() as u64;
+        let stop = log.status == "failed" && !req.continue_on_error;
+        logs.push(log);
+        if stop {
+            break;
+        }
+    }
+
+    Ok(DataTransferResult {
+        job_id: job_id.to_string(),
+        tables_succeeded: logs.iter().filter(|l| l.status == "succeeded").count(),
+        tables_failed: logs
+            .iter()
+            .filter(|l| l.status == "failed" || l.status == "partial")
+            .count(),
+        total_rows_transferred: logs.iter().map(|l| l.rows_transferred).sum(),
+        cancelled,
+        duration_ms: started.elapsed().as_millis() as u64,
+        table_logs: logs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(name: &str, data_type: &str, column_type: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: data_type.into(),
+            column_type: column_type.into(),
+            ordinal_position: 1,
+            is_nullable: true,
+            default_value: None,
+            is_primary_key: false,
+            is_auto_increment: false,
+            is_generated: false,
+            character_max_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            collation: None,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn mysql_to_postgres_maps_types_with_warnings() {
+        let mut c = col("age", "int", "int unsigned");
+        c.is_nullable = false;
+        let (pc, w) = map_column(&c, DatabaseEngine::Mysql, DatabaseEngine::Postgres, None);
+        assert_eq!(pc.ty, "BIGINT");
+        assert!(w.iter().any(|m| m.contains("UNSIGNED")));
+
+        let flag = col("active", "tinyint", "tinyint(1)");
+        let (pc, _) = map_column(&flag, DatabaseEngine::Mysql, DatabaseEngine::Postgres, None);
+        assert_eq!(pc.ty, "BOOLEAN");
+
+        let mut name = col("name", "varchar", "varchar(80)");
+        name.character_max_length = Some(80);
+        let (pc, w) = map_column(&name, DatabaseEngine::Mysql, DatabaseEngine::Mssql, None);
+        assert_eq!(pc.ty, "NVARCHAR(80)");
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn same_family_keeps_type_and_blobs_are_nulled() {
+        let c = col("price", "decimal", "decimal(10,2)");
+        let (pc, w) = map_column(&c, DatabaseEngine::Mysql, DatabaseEngine::Mariadb, None);
+        assert_eq!(pc.ty, "decimal(10,2)");
+        assert!(w.is_empty());
+
+        let b = col("avatar", "blob", "blob");
+        let (pc, w) = map_column(&b, DatabaseEngine::Mysql, DatabaseEngine::Mysql, None);
+        assert!(pc.nullable);
+        assert!(w.iter().any(|m| m.contains("Binary")));
+    }
+
+    #[test]
+    fn create_table_ddl_per_dialect() {
+        let cols = vec![
+            PlannedCol {
+                name: "id".into(),
+                ty: "INTEGER".into(),
+                nullable: false,
+                auto_inc: true,
+                primary_key: true,
+                kind: Kind::Int,
+            },
+            PlannedCol {
+                name: "label".into(),
+                ty: "NVARCHAR(50)".into(),
+                nullable: true,
+                auto_inc: false,
+                primary_key: false,
+                kind: Kind::Varchar(50),
+            },
+        ];
+        let pks = vec!["id".to_string()];
+        let sqlite = build_create_table(DatabaseEngine::Sqlite, "\"t\"", &cols, &pks);
+        assert!(sqlite.contains("\"id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
+        assert!(!sqlite.contains("PRIMARY KEY (\"id\")"));
+
+        let mssql = build_create_table(DatabaseEngine::Mssql, "[dbo].[t]", &cols, &pks);
+        assert!(mssql.contains("[id] INTEGER IDENTITY(1,1) NOT NULL"));
+        assert!(mssql.contains("PRIMARY KEY ([id])"));
+
+        let pg = build_create_table(DatabaseEngine::Postgres, "\"t\"", &cols, &pks);
+        assert!(pg.contains("GENERATED BY DEFAULT AS IDENTITY"));
+    }
+
+    #[test]
+    fn literals_are_dialect_aware() {
+        assert_eq!(
+            sql_literal(DatabaseEngine::Mysql, &Value::String("a\\b'c".into()), false),
+            "'a\\\\b''c'"
+        );
+        assert_eq!(
+            sql_literal(DatabaseEngine::Mssql, &Value::String("é".into()), false),
+            "N'é'"
+        );
+        assert_eq!(
+            sql_literal(DatabaseEngine::Postgres, &serde_json::json!(1), true),
+            "TRUE"
+        );
+        assert_eq!(
+            sql_literal(DatabaseEngine::Sqlite, &Value::Bool(false), false),
+            "0"
+        );
+    }
+}

@@ -1,0 +1,506 @@
+use std::io::{Read, Write};
+use std::process::Stdio;
+use std::time::Instant;
+
+use base64::Engine;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::connection::ManagedSession;
+use crate::error::{AppError, AppResult, ErrorCategory};
+use crate::models::{
+    BackupRequest, BackupResult, DatabaseEngine, ExportScope, NativeToolStatus, QueryOptions,
+    RestoreRequest, RestoreResult, SchemaExportOptions,
+};
+use crate::query::split_sql_statements;
+use crate::security::{CredentialVault, SecretKind, validate_safe_file_path};
+
+/// Detects installed official CLI backup/restore utilities on the host OS (Spec Section 10).
+pub async fn detect_native_tools() -> Vec<NativeToolStatus> {
+    let candidates = ["mysqldump", "mysql", "pg_dump", "pg_restore", "psql"];
+    let mut results = Vec::with_capacity(candidates.len());
+
+    for bin in candidates {
+        let check = Command::new(bin)
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+
+        match check {
+            Ok(out) if out.status.success() => {
+                let ver = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                results.push(NativeToolStatus {
+                    name: bin.to_string(),
+                    available: true,
+                    version: Some(ver),
+                    binary_path: Some(bin.to_string()),
+                });
+            }
+            _ => {
+                results.push(NativeToolStatus {
+                    name: bin.to_string(),
+                    available: false,
+                    version: None,
+                    binary_path: None,
+                });
+            }
+        }
+    }
+
+    results
+}
+
+async fn is_tool_available(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Runs a database backup using either official native CLI utilities (`mysqldump` / `pg_dump`)
+/// when requested and available, or the built-in driver SQL dump engine, reporting honest
+/// snapshot consistency guarantees per Spec Section 10.
+pub async fn run_backup(
+    session: &ManagedSession,
+    req: &BackupRequest,
+    vault: &CredentialVault,
+) -> AppResult<BackupResult> {
+    let start = Instant::now();
+    let engine = session.profile.engine;
+    let db_name = req
+        .database
+        .clone()
+        .or_else(|| session.profile.default_database.clone())
+        .unwrap_or_default();
+
+    let effective_host = if session.ssh_tunnel.is_some() {
+        "127.0.0.1".to_string()
+    } else {
+        session.profile.host.clone()
+    };
+    let effective_port = session
+        .ssh_tunnel
+        .as_ref()
+        .map(|t| t.local_port)
+        .unwrap_or(session.profile.port);
+
+    let db_password = vault.get_secret(&session.profile.id, SecretKind::DbPassword)?;
+
+    let (raw_dump, method_used, consistency_note) = match engine {
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb
+            if req.prefer_native_cli && !db_name.is_empty() && is_tool_available("mysqldump").await =>
+        {
+            let mut cmd = Command::new("mysqldump");
+            cmd.arg("-h")
+                .arg(&effective_host)
+                .arg("-P")
+                .arg(effective_port.to_string())
+                .arg("-u")
+                .arg(&session.profile.username)
+                .arg("--single-transaction")
+                .arg("--routines")
+                .arg("--triggers");
+
+            if !req.include_data {
+                cmd.arg("--no-data");
+            }
+            if !req.include_structure {
+                cmd.arg("--no-create-info");
+            }
+            cmd.arg(&db_name);
+            for t in &req.tables {
+                cmd.arg(t);
+            }
+            if let Some(ref pwd) = db_password {
+                cmd.env("MYSQL_PWD", pwd);
+            }
+
+            let out = cmd.output().await.map_err(|e| {
+                AppError::new(
+                    ErrorCategory::ImportExportError,
+                    "Failed to launch mysqldump utility.",
+                )
+                .with_detail(e.to_string())
+            })?;
+
+            if !out.status.success() {
+                let err_txt = String::from_utf8_lossy(&out.stderr).to_string();
+                return Err(AppError::new(
+                    ErrorCategory::ImportExportError,
+                    "mysqldump exited with an error.",
+                )
+                .with_detail(err_txt));
+            }
+
+            (
+                out.stdout,
+                "Native CLI (mysqldump --single-transaction)".to_string(),
+                "Consistent InnoDB point-in-time snapshot via --single-transaction.".to_string(),
+            )
+        }
+        DatabaseEngine::Postgres
+            if req.prefer_native_cli && !db_name.is_empty() && is_tool_available("pg_dump").await =>
+        {
+            let mut cmd = Command::new("pg_dump");
+            cmd.arg("-h")
+                .arg(&effective_host)
+                .arg("-p")
+                .arg(effective_port.to_string())
+                .arg("-U")
+                .arg(&session.profile.username)
+                .arg("--no-password");
+
+            if !req.include_data {
+                cmd.arg("--schema-only");
+            }
+            if !req.include_structure {
+                cmd.arg("--data-only");
+            }
+            if let Some(ref sch) = req.schema.as_deref().filter(|s| !s.is_empty()) {
+                cmd.arg("-n").arg(sch);
+            }
+            for t in &req.tables {
+                cmd.arg("-t").arg(t);
+            }
+            cmd.arg(&db_name);
+
+            if let Some(ref pwd) = db_password {
+                cmd.env("PGPASSWORD", pwd);
+            }
+
+            let out = cmd.output().await.map_err(|e| {
+                AppError::new(
+                    ErrorCategory::ImportExportError,
+                    "Failed to launch pg_dump utility.",
+                )
+                .with_detail(e.to_string())
+            })?;
+
+            if !out.status.success() {
+                let err_txt = String::from_utf8_lossy(&out.stderr).to_string();
+                return Err(AppError::new(
+                    ErrorCategory::ImportExportError,
+                    "pg_dump exited with an error.",
+                )
+                .with_detail(err_txt));
+            }
+
+            (
+                out.stdout,
+                "Native CLI (pg_dump)".to_string(),
+                "Transactionally consistent PostgreSQL MVCC snapshot via pg_dump.".to_string(),
+            )
+        }
+        _ => {
+            // Built-in Rust driver SQL dump fallback (works without external CLI tools)
+            let sql = session
+                .driver_session
+                .export_schema(
+                    &ExportScope {
+                        database: req.database.clone(),
+                        schema: req.schema.clone(),
+                        tables: req.tables.clone(),
+                    },
+                    &SchemaExportOptions {
+                        include_structure: req.include_structure,
+                        include_data: req.include_data,
+                        include_drop_table: true,
+                        max_rows_per_table: Some(100_000),
+                    },
+                )
+                .await?;
+
+            let note = if engine == DatabaseEngine::Sqlite {
+                "Generated from local SQLite file via built-in SQL dump.".to_string()
+            } else {
+                "Generated table-by-table via built-in driver (install mysqldump/pg_dump for cross-table MVCC snapshot consistency).".to_string()
+            };
+
+            (
+                sql.into_bytes(),
+                "Built-in Rust SQL Dump Engine".to_string(),
+                note,
+            )
+        }
+    };
+
+    let base_name = if db_name.is_empty() {
+        format!("{}_backup", engine.as_str())
+    } else {
+        format!("{}_backup", db_name)
+    };
+
+    let (final_bytes, suggested_file_name) = if req.compress_gzip {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_dump)
+            .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+        let gz = enc
+            .finish()
+            .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+        (gz, format!("{}.sql.gz", base_name))
+    } else {
+        (raw_dump, format!("{}.sql", base_name))
+    };
+
+    let size_bytes = final_bytes.len();
+    if let Some(ref out_path) = req
+        .output_file_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let safe = validate_safe_file_path(out_path)?;
+        tokio::fs::write(&safe, &final_bytes)
+            .await
+            .map_err(|e| AppError::new(ErrorCategory::FileAccessError, e.to_string()))?;
+
+        return Ok(BackupResult {
+            method_used,
+            consistency_note,
+            suggested_file_name,
+            saved_file_path: Some(safe.to_string_lossy().to_string()),
+            download_base64: None,
+            size_bytes,
+            duration_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&final_bytes);
+    Ok(BackupResult {
+        method_used,
+        consistency_note,
+        suggested_file_name,
+        saved_file_path: None,
+        download_base64: Some(b64),
+        size_bytes,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Restores a `.sql` or `.sql.gz` dump into the target database after validating Read-Only and overwrite confirmation.
+pub async fn run_restore(
+    session: &ManagedSession,
+    req: &RestoreRequest,
+    vault: &CredentialVault,
+) -> AppResult<RestoreResult> {
+    if session.profile.read_only {
+        return Err(AppError::new(
+            ErrorCategory::ReadOnlyViolation,
+            "Cannot restore a backup while connection is in Read-Only mode.",
+        ));
+    }
+    if !req.confirmed_overwrite {
+        return Err(AppError::validation(
+            "Explicit overwrite confirmation is required before running database restore.",
+        ));
+    }
+
+    let start = Instant::now();
+    let raw_bytes = if let Some(ref sql) = req.raw_sql {
+        sql.as_bytes().to_vec()
+    } else if let Some(ref b64) = req.content_base64.as_deref().filter(|s| !s.is_empty()) {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?
+    } else if let Some(ref path) = req.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        let safe = validate_safe_file_path(path)?;
+        tokio::fs::read(&safe)
+            .await
+            .map_err(|e| AppError::new(ErrorCategory::FileAccessError, e.to_string()))?
+    } else {
+        return Err(AppError::validation("Select a SQL backup file to restore."));
+    };
+
+    let sql_bytes = if req.is_gzipped
+        || req
+            .file_path
+            .as_deref()
+            .map(|p| p.to_lowercase().ends_with(".gz"))
+            .unwrap_or(false)
+    {
+        let mut decoder = GzDecoder::new(&raw_bytes[..]);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+        out
+    } else {
+        raw_bytes
+    };
+
+    let engine = session.profile.engine;
+    let target_db = req
+        .target_database
+        .clone()
+        .or_else(|| session.profile.default_database.clone())
+        .unwrap_or_default();
+
+    let effective_host = if session.ssh_tunnel.is_some() {
+        "127.0.0.1".to_string()
+    } else {
+        session.profile.host.clone()
+    };
+    let effective_port = session
+        .ssh_tunnel
+        .as_ref()
+        .map(|t| t.local_port)
+        .unwrap_or(session.profile.port);
+
+    let db_password = vault.get_secret(&session.profile.id, SecretKind::DbPassword)?;
+
+    // Option 1: Native CLI restore when requested and available
+    if req.prefer_native_cli && !target_db.is_empty() {
+        if matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb)
+            && is_tool_available("mysql").await
+        {
+            let mut cmd = Command::new("mysql");
+            cmd.arg("-h")
+                .arg(&effective_host)
+                .arg("-P")
+                .arg(effective_port.to_string())
+                .arg("-u")
+                .arg(&session.profile.username)
+                .arg(&target_db)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            if let Some(ref pwd) = db_password {
+                cmd.env("MYSQL_PWD", pwd);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(&sql_bytes)
+                    .await
+                    .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+            if !out.status.success() {
+                return Err(AppError::new(
+                    ErrorCategory::ImportExportError,
+                    "mysql restore failed.",
+                )
+                .with_detail(String::from_utf8_lossy(&out.stderr).to_string()));
+            }
+            let stmt_est = String::from_utf8_lossy(&sql_bytes).matches(';').count();
+            return Ok(RestoreResult {
+                method_used: "Native CLI (mysql)".to_string(),
+                statements_executed: stmt_est.max(1),
+                duration_ms: start.elapsed().as_millis() as u64,
+                warnings: Vec::new(),
+            });
+        }
+
+        if engine == DatabaseEngine::Postgres && is_tool_available("psql").await {
+            let mut cmd = Command::new("psql");
+            cmd.arg("-h")
+                .arg(&effective_host)
+                .arg("-p")
+                .arg(effective_port.to_string())
+                .arg("-U")
+                .arg(&session.profile.username)
+                .arg("-d")
+                .arg(&target_db)
+                .arg("-v")
+                .arg("ON_ERROR_STOP=1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            if let Some(ref pwd) = db_password {
+                cmd.env("PGPASSWORD", pwd);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(&sql_bytes)
+                    .await
+                    .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|e| AppError::new(ErrorCategory::ImportExportError, e.to_string()))?;
+            if !out.status.success() {
+                return Err(AppError::new(
+                    ErrorCategory::ImportExportError,
+                    "psql restore failed.",
+                )
+                .with_detail(String::from_utf8_lossy(&out.stderr).to_string()));
+            }
+            let stmt_est = String::from_utf8_lossy(&sql_bytes).matches(';').count();
+            return Ok(RestoreResult {
+                method_used: "Native CLI (psql)".to_string(),
+                statements_executed: stmt_est.max(1),
+                duration_ms: start.elapsed().as_millis() as u64,
+                warnings: Vec::new(),
+            });
+        }
+    }
+
+    // Option 2: Built-in statement-by-statement SQL Restore Engine
+    let script = String::from_utf8_lossy(&sql_bytes);
+    let stmts = split_sql_statements(&script);
+    let opts = QueryOptions {
+        database: if target_db.is_empty() {
+            None
+        } else {
+            Some(target_db)
+        },
+        limit: None,
+        timeout_secs: Some(300),
+        confirmed_destructive: true,
+        explain: false,
+        explain_analyze: false,
+    };
+
+    let mut executed = 0usize;
+    let mut warnings = Vec::new();
+    for (idx, s) in stmts.iter().enumerate() {
+        match session
+            .driver_session
+            .execute_query(&s.sql, &opts, CancellationToken::new())
+            .await
+        {
+            Ok(_) => executed += 1,
+            Err(e) => {
+                warnings.push(format!("Statement #{}: {}", idx + 1, e.message));
+                if warnings.len() >= 25 {
+                    warnings.push("Stopped after 25 statement errors.".into());
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(RestoreResult {
+        method_used: "Built-in Rust SQL Restore Engine".to_string(),
+        statements_executed: executed,
+        duration_ms: start.elapsed().as_millis() as u64,
+        warnings,
+    })
+}
