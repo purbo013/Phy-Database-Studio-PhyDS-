@@ -5,15 +5,18 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Code2,
   Columns3,
+  Copy,
   Download,
   Filter,
   KeyRound,
   Layers,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -62,6 +65,8 @@ const filterGroup = ref<FilterGroup>({ logic: 'AND', rules: [] });
 const hiddenColumns = reactive<Record<string, boolean>>({});
 const columnsMenuOpen = ref(false);
 const columnsMenuRef = ref<HTMLElement | null>(null);
+const rowActionsOpen = ref(false);
+const rowActionsRef = ref<HTMLElement | null>(null);
 
 const visibleColumnEntries = computed(() => {
   const cols = pageData.value?.columns ?? [];
@@ -80,14 +85,19 @@ function showAllColumns() {
 }
 
 function handleColMenuDocClick(e: MouseEvent) {
-  if (!columnsMenuOpen.value) return;
-  if (columnsMenuRef.value && !columnsMenuRef.value.contains(e.target as Node)) {
+  if (columnsMenuOpen.value && columnsMenuRef.value && !columnsMenuRef.value.contains(e.target as Node)) {
     columnsMenuOpen.value = false;
+  }
+  if (rowActionsOpen.value && rowActionsRef.value && !rowActionsRef.value.contains(e.target as Node)) {
+    rowActionsOpen.value = false;
   }
 }
 
 function handleColMenuKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') columnsMenuOpen.value = false;
+  if (e.key === 'Escape') {
+    columnsMenuOpen.value = false;
+    rowActionsOpen.value = false;
+  }
 }
 
 onBeforeUnmount(() => {
@@ -104,6 +114,10 @@ const selectedRowIdx = ref<number | null>(null);
 const editingCell = ref<{ rowIdx: number; colIdx: number; draft: string; isNull: boolean } | null>(
   null,
 );
+const editingRow = ref<{
+  rowIdx: number;
+  fields: { colIdx: number; name: string; dataType: string; isPk: boolean; draft: string; isNull: boolean }[];
+} | null>(null);
 
 const allowUnsafeKeylessEdit = ref(false);
 const sqlPreviewModal = ref<{ statements: string[] } | null>(null);
@@ -203,10 +217,31 @@ function isCellDirty(rowIdx: number, colIdx: number): boolean {
   return Boolean(colName && editedCells[rowIdx] && colName in editedCells[rowIdx]);
 }
 
-function startCellEdit(rowIdx: number, colIdx: number) {
+function parseDraftValue(draft: string, isNull: boolean, dataType: string): unknown {
+  if (isNull) return null;
+  const dt = dataType.toUpperCase();
+  if (
+    (dt.includes('INT') || dt.includes('NUMERIC') || dt.includes('FLOAT') || dt.includes('REAL')) &&
+    draft.trim() !== '' &&
+    !Number.isNaN(Number(draft))
+  ) {
+    return Number(draft);
+  }
+  if (dt === 'BOOL' || dt === 'BOOLEAN') {
+    return draft.toLowerCase() === 'true' || draft === '1';
+  }
+  return draft;
+}
+
+function formatForInput(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  return typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val);
+}
+
+function canEditTable(): boolean {
   if (session.value?.server.readOnly) {
     toasts.push({ kind: 'warning', title: 'Connection is in Read-Only mode' });
-    return;
+    return false;
   }
   if (!pageData.value?.hasUniqueKey && !allowUnsafeKeylessEdit.value) {
     toasts.push({
@@ -214,32 +249,28 @@ function startCellEdit(rowIdx: number, colIdx: number) {
       title: 'Table has no Primary / Unique Key',
       suggestion: 'Enable "Unlock keyless editing" banner if you want to edit using full-row predicates.',
     });
-    return;
+    return false;
   }
+  return true;
+}
+
+function startCellEdit(rowIdx: number, colIdx: number) {
+  if (!canEditTable()) return;
   const current = getEffectiveCellValue(rowIdx, colIdx);
   editingCell.value = {
     rowIdx,
     colIdx,
-    draft: current === null || current === undefined ? '' : typeof current === 'object' ? JSON.stringify(current) : String(current),
+    draft: formatForInput(current),
     isNull: current === null || current === undefined,
   };
 }
 
-function commitCellEdit() {
+function commitCellEdit(saveImmediately = false) {
   if (!editingCell.value || !pageData.value) return;
   const { rowIdx, colIdx, draft, isNull } = editingCell.value;
   const col = pageData.value.columns[colIdx];
   const orig = pageData.value.rows[rowIdx][colIdx];
-
-  let parsed: unknown = isNull ? null : draft;
-  if (!isNull) {
-    const dt = col.dataType.toUpperCase();
-    if ((dt.includes('INT') || dt.includes('NUMERIC') || dt.includes('FLOAT') || dt.includes('REAL')) && draft.trim() !== '' && !Number.isNaN(Number(draft))) {
-      parsed = Number(draft);
-    } else if (dt === 'BOOL' || dt === 'BOOLEAN') {
-      parsed = draft.toLowerCase() === 'true' || draft === '1';
-    }
-  }
+  const parsed = parseDraftValue(draft, isNull, col.dataType);
 
   if (parsed === orig) {
     if (editedCells[rowIdx]) {
@@ -251,6 +282,48 @@ function commitCellEdit() {
     editedCells[rowIdx][col.name] = parsed;
   }
   editingCell.value = null;
+  if (saveImmediately && pendingMutationsCount.value > 0) {
+    void applyPendingChanges();
+  }
+}
+
+function startRowEdit(rowIdx: number) {
+  if (!pageData.value || !canEditTable()) return;
+  selectedRowIdx.value = rowIdx;
+  const fields = pageData.value.columns.map((col, colIdx) => {
+    const current = getEffectiveCellValue(rowIdx, colIdx);
+    return {
+      colIdx,
+      name: col.name,
+      dataType: col.dataType,
+      isPk: pageData.value!.primaryKeys.includes(col.name),
+      draft: formatForInput(current),
+      isNull: current === null || current === undefined,
+    };
+  });
+  editingRow.value = { rowIdx, fields };
+}
+
+function commitRowEdit(saveImmediately = false) {
+  if (!editingRow.value || !pageData.value) return;
+  const { rowIdx, fields } = editingRow.value;
+  for (const f of fields) {
+    const orig = pageData.value.rows[rowIdx][f.colIdx];
+    const parsed = parseDraftValue(f.draft, f.isNull, f.dataType);
+    if (parsed === orig) {
+      if (editedCells[rowIdx]) {
+        delete editedCells[rowIdx][f.name];
+        if (Object.keys(editedCells[rowIdx]).length === 0) delete editedCells[rowIdx];
+      }
+    } else {
+      if (!editedCells[rowIdx]) editedCells[rowIdx] = {};
+      editedCells[rowIdx][f.name] = parsed;
+    }
+  }
+  editingRow.value = null;
+  if (saveImmediately && pendingMutationsCount.value > 0) {
+    void applyPendingChanges();
+  }
 }
 
 function addInsertedRow() {
@@ -498,48 +571,107 @@ function copyCellValue(rIdx: number, cIdx: number) {
 
         <div class="h-4 w-px bg-slate-300 dark:bg-slate-700 mx-1" />
 
-        <button
-          type="button"
-          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
-          @click="addInsertedRow"
-        >
-          <Plus class="w-3.5 h-3.5 text-emerald-500" />
-          Insert Row
-        </button>
+        <!-- Grouped Row Actions Dropdown (Insert, Edit, Delete, Copy INSERT/JSON/CSV) -->
+        <div ref="rowActionsRef" class="relative">
+          <button
+            type="button"
+            class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 font-medium"
+            title="Row Actions (Insert, Edit, Delete, Copy as INSERT / JSON / CSV)"
+            @click.stop="rowActionsOpen = !rowActionsOpen"
+          >
+            <Pencil class="w-3.5 h-3.5 text-blue-500" />
+            <span>Row Actions</span>
+            <ChevronDown
+              class="w-3 h-3 text-slate-400 transition-transform"
+              :class="rowActionsOpen ? 'rotate-180' : ''"
+            />
+          </button>
 
-        <button
-          type="button"
-          :disabled="selectedRowIdx === null"
-          class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-rose-500/10 text-rose-500 disabled:opacity-40 inline-flex items-center gap-1"
-          @click="toggleDeleteSelectedRow"
-        >
-          <Trash2 class="w-3.5 h-3.5" />
-          Delete Row
-        </button>
+          <div
+            v-if="rowActionsOpen"
+            class="absolute left-0 mt-1.5 w-60 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl py-1.5 z-50 text-xs"
+            @click.stop
+          >
+            <button
+              type="button"
+              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+              @click="rowActionsOpen = false; addInsertedRow()"
+            >
+              <Plus class="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Insert Row</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Add a new row to this table
+                </div>
+              </div>
+            </button>
 
-        <template v-if="selectedRowIdx !== null">
-          <button
-            type="button"
-            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
-            @click="copySelectedRowAs('sql')"
-          >
-            Copy INSERT
-          </button>
-          <button
-            type="button"
-            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
-            @click="copySelectedRowAs('json')"
-          >
-            JSON
-          </button>
-          <button
-            type="button"
-            class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800"
-            @click="copySelectedRowAs('csv')"
-          >
-            CSV
-          </button>
-        </template>
+            <button
+              type="button"
+              :disabled="selectedRowIdx === null"
+              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-start gap-2.5"
+              @click="rowActionsOpen = false; selectedRowIdx !== null && startRowEdit(selectedRowIdx)"
+            >
+              <Pencil class="w-3.5 h-3.5 text-blue-500 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Edit Row</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Edit all columns of selected row
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              :disabled="selectedRowIdx === null"
+              class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-start gap-2.5"
+              @click="rowActionsOpen = false; toggleDeleteSelectedRow()"
+            >
+              <Trash2 class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Delete Row</div>
+                <div class="text-[10px] text-rose-400/80 leading-tight mt-0.5">
+                  Mark selected row for deletion
+                </div>
+              </div>
+            </button>
+
+            <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+            <div class="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+              Copy Selected Row
+            </div>
+
+            <button
+              type="button"
+              :disabled="selectedRowIdx === null"
+              class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
+              @click="rowActionsOpen = false; copySelectedRowAs('sql')"
+            >
+              <Code2 class="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+              <span>Copy as SQL INSERT</span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="selectedRowIdx === null"
+              class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
+              @click="rowActionsOpen = false; copySelectedRowAs('json')"
+            >
+              <Copy class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>Copy as JSON</span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="selectedRowIdx === null"
+              class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
+              @click="rowActionsOpen = false; copySelectedRowAs('csv')"
+            >
+              <Copy class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span>Copy as CSV</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Right Actions: Pending CRUD + Structure + Export -->
@@ -716,7 +848,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
           <tr
             v-for="(_row, rIdx) in pageData.rows"
             :key="rIdx"
-            class="border-b border-slate-100 dark:border-slate-800/70 transition-colors"
+            class="group border-b border-slate-100 dark:border-slate-800/70 transition-colors"
             :class="[
               deletedRows[rIdx]
                 ? 'bg-rose-500/15 line-through opacity-60'
@@ -726,60 +858,40 @@ function copyCellValue(rIdx: number, cIdx: number) {
             ]"
             @click="selectedRowIdx = rIdx"
           >
-            <td class="px-2.5 py-1 text-slate-400 border-r border-slate-100 dark:border-slate-800/70">
-              {{ (page - 1) * pageSize + rIdx + 1 }}
+            <td class="px-2 py-1 text-slate-400 border-r border-slate-100 dark:border-slate-800/70 whitespace-nowrap">
+              <div class="flex items-center justify-between gap-1.5">
+                <span>{{ (page - 1) * pageSize + rIdx + 1 }}</span>
+                <button
+                  type="button"
+                  title="Edit Row"
+                  class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-blue-500/20 text-blue-500 transition"
+                  :class="selectedRowIdx === rIdx ? '!opacity-100' : ''"
+                  @click.stop="startRowEdit(rIdx)"
+                >
+                  <Pencil class="w-3 h-3" />
+                </button>
+              </div>
             </td>
             <td
               v-for="{ cIdx } in visibleColumnEntries"
               :key="cIdx"
-              class="px-3 py-1 border-r border-slate-100 dark:border-slate-800/70 max-w-xs truncate"
+              class="px-3 py-1 border-r border-slate-100 dark:border-slate-800/70 max-w-xs truncate cursor-pointer"
               :class="isCellDirty(rIdx, cIdx) ? 'bg-amber-500/20 font-semibold' : ''"
-              title="Double-click to edit · Right-click to copy cell"
+              title="Double-click to edit cell · Right-click to copy cell"
               @dblclick="startCellEdit(rIdx, cIdx)"
               @contextmenu.prevent.stop="copyCellValue(rIdx, cIdx)"
             >
-              <!-- Inline Editor -->
-              <div
-                v-if="editingCell && editingCell.rowIdx === rIdx && editingCell.colIdx === cIdx"
-                class="flex items-center gap-1"
-                @click.stop
-              >
-                <input
-                  v-model="editingCell.draft"
-                  :disabled="editingCell.isNull"
-                  type="text"
-                  autofocus
-                  class="w-full rounded border border-blue-500 bg-white dark:bg-surface-900 px-1.5 py-0.5 focus:outline-none"
-                  @keyup.enter="commitCellEdit"
-                  @keyup.esc="editingCell = null"
-                />
-                <label class="inline-flex items-center gap-0.5 text-[10px] text-slate-400 shrink-0">
-                  <input v-model="editingCell.isNull" type="checkbox" />
-                  NULL
-                </label>
-                <button
-                  type="button"
-                  class="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px]"
-                  @click="commitCellEdit"
-                >
-                  OK
-                </button>
-              </div>
-
-              <!-- Read Display -->
-              <template v-else>
-                <span
-                  v-if="getEffectiveCellValue(rIdx, cIdx) === null || getEffectiveCellValue(rIdx, cIdx) === undefined"
-                  class="px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-400 italic text-[10px]"
-                >NULL</span>
-                <span v-else>
-                  {{
-                    typeof getEffectiveCellValue(rIdx, cIdx) === 'object'
-                      ? JSON.stringify(getEffectiveCellValue(rIdx, cIdx))
-                      : String(getEffectiveCellValue(rIdx, cIdx))
-                  }}
-                </span>
-              </template>
+              <span
+                v-if="getEffectiveCellValue(rIdx, cIdx) === null || getEffectiveCellValue(rIdx, cIdx) === undefined"
+                class="px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-400 italic text-[10px]"
+              >NULL</span>
+              <span v-else>
+                {{
+                  typeof getEffectiveCellValue(rIdx, cIdx) === 'object'
+                    ? JSON.stringify(getEffectiveCellValue(rIdx, cIdx))
+                    : String(getEffectiveCellValue(rIdx, cIdx))
+                }}
+              </span>
             </td>
           </tr>
         </tbody>
@@ -825,6 +937,179 @@ function copyCellValue(rIdx: number, cIdx: number) {
         >
           <ChevronRight class="w-3.5 h-3.5" />
         </button>
+      </div>
+    </div>
+
+    <!-- Edit Cell Popup Modal -->
+    <div
+      v-if="editingCell && pageData"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+      @click="editingCell = null"
+    >
+      <div
+        class="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl overflow-hidden"
+        @click.stop
+      >
+        <div class="flex items-center justify-between px-5 py-3 border-b border-slate-200 dark:border-slate-800">
+          <div class="flex items-center gap-2 min-w-0">
+            <Pencil class="w-4 h-4 text-blue-500 shrink-0" />
+            <h3 class="text-sm font-semibold truncate">
+              Edit Cell: <span class="font-mono text-blue-600 dark:text-blue-400">{{ pageData.columns[editingCell.colIdx]?.name }}</span>
+            </h3>
+            <span class="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 font-mono text-[10px] text-slate-500 shrink-0">
+              {{ pageData.columns[editingCell.colIdx]?.dataType }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
+            @click="editingCell = null"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <div class="p-5 space-y-3">
+          <div class="flex items-center justify-between text-[11px] text-slate-400">
+            <span>Row #{{ (page - 1) * pageSize + editingCell.rowIdx + 1 }}</span>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-600 dark:text-slate-300 font-medium">
+              <input v-model="editingCell.isNull" type="checkbox" class="rounded" />
+              Set value to NULL
+            </label>
+          </div>
+
+          <textarea
+            v-model="editingCell.draft"
+            :disabled="editingCell.isNull"
+            rows="6"
+            autofocus
+            placeholder="Enter cell value..."
+            class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono text-xs focus:outline-none focus:border-blue-500 disabled:opacity-40 resize-y"
+            @keydown.ctrl.enter.prevent="commitCellEdit(false)"
+            @keydown.esc.prevent="editingCell = null"
+          />
+          <div class="text-[10px] text-slate-400 flex items-center justify-between">
+            <span>Tip: Press <kbd class="font-mono px-1 rounded bg-slate-200 dark:bg-slate-800">Ctrl+Enter</kbd> to apply</span>
+            <span v-if="!editingCell.isNull">{{ editingCell.draft.length }} chars</span>
+          </div>
+        </div>
+
+        <div class="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            @click="editingCell = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+            @click="commitCellEdit(false)"
+          >
+            Apply to Grid
+          </button>
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+            @click="commitCellEdit(true)"
+          >
+            <Check class="w-3.5 h-3.5" />
+            Save Now
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Edit Row Popup Modal -->
+    <div
+      v-if="editingRow && pageData"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+      @click="editingRow = null"
+    >
+      <div
+        class="w-full max-w-2xl max-h-[85vh] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl flex flex-col overflow-hidden"
+        @click.stop
+      >
+        <div class="flex items-center justify-between px-5 py-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
+          <div class="flex items-center gap-2">
+            <Pencil class="w-4 h-4 text-blue-500" />
+            <h3 class="text-sm font-semibold">
+              Edit Row #{{ (page - 1) * pageSize + editingRow.rowIdx + 1 }}
+            </h3>
+            <span class="text-[11px] text-slate-400">
+              ({{ editingRow.fields.length }} columns)
+            </span>
+          </div>
+          <button
+            type="button"
+            class="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
+            @click="editingRow = null"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-5 space-y-3">
+          <div
+            v-for="field in editingRow.fields"
+            :key="field.name"
+            class="space-y-1"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <label class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <KeyRound v-if="field.isPk" class="w-3 h-3 text-amber-400 shrink-0" />
+                <span>{{ field.name }}</span>
+                <span class="px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-slate-800 text-[10px] font-normal text-slate-500">
+                  {{ field.dataType }}
+                </span>
+              </label>
+              <label class="inline-flex items-center gap-1 text-[11px] text-slate-500 cursor-pointer shrink-0">
+                <input v-model="field.isNull" type="checkbox" class="rounded" />
+                NULL
+              </label>
+            </div>
+            <textarea
+              v-if="field.draft.length > 80 || field.draft.includes('\n') || /text|json|clob/i.test(field.dataType)"
+              v-model="field.draft"
+              :disabled="field.isNull"
+              rows="3"
+              class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono text-xs focus:outline-none focus:border-blue-500 disabled:opacity-40 resize-y"
+            />
+            <input
+              v-else
+              v-model="field.draft"
+              :disabled="field.isNull"
+              type="text"
+              class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono text-xs focus:outline-none focus:border-blue-500 disabled:opacity-40"
+            />
+          </div>
+        </div>
+
+        <div class="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2 shrink-0">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            @click="editingRow = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+            @click="commitRowEdit(false)"
+          >
+            Apply to Grid
+          </button>
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+            @click="commitRowEdit(true)"
+          >
+            <Check class="w-3.5 h-3.5" />
+            Save Now
+          </button>
+        </div>
       </div>
     </div>
 
