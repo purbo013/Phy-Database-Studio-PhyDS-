@@ -41,8 +41,11 @@ const checkingTools = ref(false);
 const running = ref(false);
 const tools = ref<NativeToolStatus[]>([]);
 
+const availableSchemas = ref<string[]>([]);
+
 const backupForm = reactive({
   database: '',
+  schema: '',
   includeStructure: true,
   includeData: true,
   preferNativeCli: true,
@@ -70,11 +73,31 @@ async function loadTools() {
   }
 }
 
+async function loadSchemas() {
+  if (!session.value?.capabilities.supportsSchemas) {
+    availableSchemas.value = [];
+    return;
+  }
+  try {
+    const items = await backendApi.listSchemas(
+      session.value.sessionId,
+      backupForm.database || null,
+    );
+    availableSchemas.value = items
+      .map((s) => s.name)
+      .filter((n) => n !== 'pg_catalog' && n !== 'information_schema');
+  } catch {
+    availableSchemas.value = [];
+  }
+}
+
 onMounted(() => {
   const db = props.tab.database ?? connStore.activeDatabase ?? '';
   backupForm.database = db;
+  backupForm.schema = props.tab.schema ?? '';
   restoreForm.targetDatabase = db;
   loadTools();
+  loadSchemas();
 });
 
 async function handleRunBackup() {
@@ -99,7 +122,7 @@ async function handleRunBackup() {
   try {
     const res = await backendApi.runDatabaseBackup(session.value.sessionId, {
       database: backupForm.database || null,
-      schema: connStore.activeSchema,
+      schema: backupForm.schema || null,
       tables: [],
       includeStructure: backupForm.includeStructure,
       includeData: backupForm.includeData,
@@ -264,14 +287,30 @@ async function handleRunRestore() {
       <!-- BACKUP VIEW -->
       <div v-if="mode === 'backup'" class="max-w-4xl mx-auto space-y-4">
         <div class="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-surface-900 space-y-3">
-          <div>
-            <label class="block font-medium mb-1">Database to Backup</label>
-            <input
-              v-model="backupForm.database"
-              type="text"
-              placeholder="Active database"
-              class="w-80 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono"
-            />
+          <div class="flex flex-wrap gap-4">
+            <div>
+              <label class="block font-medium mb-1">Database to Backup</label>
+              <input
+                v-model="backupForm.database"
+                type="text"
+                placeholder="Active database"
+                class="w-72 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono"
+                @change="loadSchemas"
+              />
+            </div>
+
+            <div v-if="session?.capabilities.supportsSchemas">
+              <label class="block font-medium mb-1">Schema</label>
+              <select
+                v-model="backupForm.schema"
+                class="w-60 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 font-mono"
+              >
+                <option value="">All Schemas (Full Database)</option>
+                <option v-for="sch in availableSchemas" :key="sch" :value="sch">
+                  {{ sch }}
+                </option>
+              </select>
+            </div>
           </div>
 
           <div class="space-y-2 pt-1">

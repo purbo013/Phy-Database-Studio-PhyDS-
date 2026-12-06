@@ -299,11 +299,14 @@ async function runExport() {
 
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block font-medium mb-1">Max Rows per Table</label>
+                <label class="block font-medium mb-1">
+                  Max Rows per Table
+                  <span v-if="form.format === 'sql_dump'" class="text-slate-400 font-normal">(0 = unlimited)</span>
+                </label>
                 <input
                   v-model.number="form.maxRowsPerTable"
                   type="number"
-                  min="1"
+                  :min="form.format === 'sql_dump' ? 0 : 1"
                   max="200000"
                   class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
                 />
@@ -325,15 +328,15 @@ async function runExport() {
             <div v-if="form.format === 'sql_dump'" class="space-y-2 pt-1">
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="form.includeStructure" type="checkbox" class="rounded" />
-                <span>Include Table DDL Structure (<code>CREATE TABLE</code>)</span>
+                <span>Include Full Schema DDL (types/enums, sequences, tables, FKs, indexes, functions, triggers)</span>
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="form.includeData" type="checkbox" class="rounded" />
-                <span>Include Table Data (<code>INSERT INTO</code>)</span>
+                <span>Include Table Data (<code>INSERT INTO</code>) &amp; sequence values</span>
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="form.includeDropTable" type="checkbox" class="rounded" />
-                <span>Include <code>DROP TABLE IF EXISTS</code></span>
+                <span>Include <code>DROP TABLE IF EXISTS</code> (safe order, no <code>CASCADE</code>)</span>
               </label>
             </div>
           </div>

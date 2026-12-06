@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use crate::models::{
     ServerInfo, SslMode, StatementResult, TableRef, TableStructure,
 };
 use crate::query::{
-    build_order_clause, build_where_clause, is_select_like, json_value_to_sql_literal,
+    build_order_clause, build_where_clause, escape_sql_literal, is_select_like,
     qualified_table_name, quote_ident, split_sql_statements,
 };
 use crate::security::validate_safe_file_path;
@@ -1115,90 +1116,61 @@ impl DriverSession for PostgresSession {
         scope: &ExportScope,
         opts: &SchemaExportOptions,
     ) -> AppResult<String> {
-        let ns = Self::resolve_schema(scope.schema.as_deref());
-        let target_tables = if !scope.tables.is_empty() {
-            scope.tables.clone()
+        let explicit_schema = scope
+            .schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let schemas_to_export: Vec<String> = if let Some(ns) = explicit_schema {
+            vec![ns]
+        } else if scope.tables.is_empty() {
+            // Full database export: include every non-system schema (e.g. public, rtlh, ...)
+            let all = self.list_schemas(scope.database.as_deref()).await?;
+            let user_schemas: Vec<String> = all
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|n| n != "pg_catalog" && n != "information_schema")
+                .collect();
+            if user_schemas.is_empty() {
+                vec!["public".to_string()]
+            } else {
+                user_schemas
+            }
         } else {
-            let objs = self.list_objects(scope.database.as_deref(), Some(&ns)).await?;
-            objs.tables.into_iter().map(|t| t.name).collect()
+            vec!["public".to_string()]
         };
 
-        let mut script = format!("-- PhyDS PostgreSQL Export (Schema: {})\nBEGIN;\n\n", ns);
+        let header_label = if schemas_to_export.len() == 1 {
+            format!("Schema: {}", schemas_to_export[0])
+        } else {
+            format!("Schemas: {}", schemas_to_export.join(", "))
+        };
 
-        for tbl in &target_tables {
-            let tref = TableRef {
-                database: scope.database.clone(),
-                schema: Some(ns.clone()),
-                table: tbl.clone(),
-            };
-            let fq = qualified_table_name(&tref, DatabaseEngine::Postgres);
-            if opts.include_drop_table {
-                script.push_str(&format!("DROP TABLE IF EXISTS {} CASCADE;\n", fq));
-            }
-            if opts.include_structure {
-                let st = self.get_table_structure(&tref).await?;
-                let mut col_defs = Vec::with_capacity(st.columns.len());
-                for c in &st.columns {
-                    let mut def = format!(
-                        "  {} {}",
-                        quote_ident(&c.name, DatabaseEngine::Postgres),
-                        c.data_type
-                    );
-                    if let Some(len) = c.character_max_length {
-                        if c.data_type.contains("character") {
-                            def.push_str(&format!("({})", len));
-                        }
-                    }
-                    if !c.is_nullable {
-                        def.push_str(" NOT NULL");
-                    }
-                    if let Some(ref dflt) = c.default_value {
-                        def.push_str(&format!(" DEFAULT {}", dflt));
-                    }
-                    col_defs.push(def);
-                }
-                if !st.primary_key_columns.is_empty() {
-                    let pk_cols: Vec<String> = st
-                        .primary_key_columns
-                        .iter()
-                        .map(|p| quote_ident(p, DatabaseEngine::Postgres))
-                        .collect();
-                    col_defs.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
-                }
+        let mut script = format!(
+            "-- PhyDS PostgreSQL Export ({})\n\
+             SET statement_timeout = 0;\n\
+             SET lock_timeout = 0;\n\
+             SET client_encoding = 'UTF8';\n\
+             SET standard_conforming_strings = on;\n\
+             SET check_function_bodies = false;\n\
+             SET client_min_messages = warning;\n\n\
+             BEGIN;\n\n",
+            header_label
+        );
+
+        let multi_schema = schemas_to_export.len() > 1;
+        for ns in &schemas_to_export {
+            if multi_schema {
                 script.push_str(&format!(
-                    "CREATE TABLE {} (\n{}\n);\n\n",
-                    fq,
-                    col_defs.join(",\n")
+                    "-- ============================================================\n\
+                     -- Schema: {}\n\
+                     -- ============================================================\n\n",
+                    ns
                 ));
             }
-            if opts.include_data {
-                let max_rows = opts.max_rows_per_table.unwrap_or(10_000);
-                let sel = format!("SELECT * FROM {} LIMIT {}", fq, max_rows);
-                let rows = sqlx::query(&sel)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
-                if let Some(first) = rows.first() {
-                    let cols: Vec<String> = first
-                        .columns()
-                        .iter()
-                        .map(|c| quote_ident(c.name(), DatabaseEngine::Postgres))
-                        .collect();
-                    for r in &rows {
-                        let vals: Vec<String> = Self::decode_row(r)
-                            .iter()
-                            .map(json_value_to_sql_literal)
-                            .collect();
-                        script.push_str(&format!(
-                            "INSERT INTO {} ({}) VALUES ({});\n",
-                            fq,
-                            cols.join(", "),
-                            vals.join(", ")
-                        ));
-                    }
-                    script.push('\n');
-                }
-            }
+            self.export_single_schema(ns, scope, opts, &mut script).await?;
         }
 
         script.push_str("COMMIT;\n");
@@ -1213,6 +1185,397 @@ impl DriverSession for PostgresSession {
 }
 
 impl PostgresSession {
+    async fn export_single_schema(
+        &self,
+        ns: &str,
+        scope: &ExportScope,
+        opts: &SchemaExportOptions,
+        script: &mut String,
+    ) -> AppResult<()> {
+        let q_ns = quote_ident(ns, DatabaseEngine::Postgres);
+        let full_schema_export = scope.tables.is_empty();
+        let target_tables = if !full_schema_export {
+            scope.tables.clone()
+        } else {
+            let objs = self.list_objects(scope.database.as_deref(), Some(ns)).await?;
+            objs.tables.into_iter().map(|t| t.name).collect()
+        };
+        let target_set: HashSet<String> = target_tables.iter().cloned().collect();
+
+        if opts.include_structure && ns != "public" {
+            script.push_str(&format!("CREATE SCHEMA IF NOT EXISTS {};\n\n", q_ns));
+        }
+
+        // Collect column metadata for all target tables via pg_catalog (exact types, defaults, identity, generated)
+        let mut table_columns: HashMap<String, Vec<PgExportColumn>> = HashMap::new();
+        let mut used_type_names: HashSet<String> = HashSet::new();
+        let mut referenced_seq_defaults: Vec<String> = Vec::new();
+
+        for tbl in &target_tables {
+            let cols = self.fetch_export_columns(ns, tbl).await?;
+            for c in &cols {
+                if c.typ_schema == ns && matches!(c.typ_type.as_str(), "e" | "d" | "c") {
+                    used_type_names.insert(c.typ_name.clone());
+                }
+                if c.elem_typ_schema.as_deref() == Some(ns)
+                    && matches!(c.elem_typ_type.as_deref(), Some("e" | "d" | "c"))
+                {
+                    if let Some(ref en) = c.elem_typ_name {
+                        used_type_names.insert(en.clone());
+                    }
+                }
+                if let Some(ref dflt) = c.default_expr {
+                    if dflt.contains("nextval(") {
+                        referenced_seq_defaults.push(dflt.clone());
+                    }
+                }
+            }
+            table_columns.insert(tbl.clone(), cols);
+        }
+
+        // 1. Custom Types (ENUM, DOMAIN, COMPOSITE) before tables
+        if opts.include_structure {
+            let type_ddls = self
+                .fetch_custom_type_ddls(ns, full_schema_export, &used_type_names)
+                .await;
+            if !type_ddls.is_empty() {
+                script.push_str("-- Custom Types (ENUM / DOMAIN / COMPOSITE)\n");
+                for ddl in type_ddls {
+                    script.push_str(&ddl);
+                    script.push('\n');
+                }
+                script.push('\n');
+            }
+        }
+
+        // 2. Sequences (created before tables so DEFAULT nextval(...) resolves cleanly)
+        let sequences = if opts.include_structure || opts.include_data {
+            self.fetch_export_sequences(
+                ns,
+                full_schema_export,
+                &target_set,
+                &referenced_seq_defaults,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
+        if opts.include_structure {
+            let standalone_or_owned: Vec<&PgExportSequence> = sequences
+                .iter()
+                .filter(|s| s.dep_type.as_deref() != Some("i"))
+                .collect();
+            if !standalone_or_owned.is_empty() {
+                script.push_str("-- Sequences\n");
+                for seq in standalone_or_owned {
+                    let fq_seq = format!(
+                        "{}.{}",
+                        q_ns,
+                        quote_ident(&seq.name, DatabaseEngine::Postgres)
+                    );
+                    let cycle = if seq.is_cycle { "CYCLE" } else { "NO CYCLE" };
+                    script.push_str(&format!(
+                        "CREATE SEQUENCE IF NOT EXISTS {}\n    AS {}\n    START WITH {}\n    INCREMENT BY {}\n    MINVALUE {}\n    MAXVALUE {}\n    CACHE {}\n    {};\n\n",
+                        fq_seq,
+                        seq.data_type,
+                        seq.start_value,
+                        seq.increment_by,
+                        seq.min_value,
+                        seq.max_value,
+                        seq.cache_size,
+                        cycle
+                    ));
+                }
+            }
+        }
+
+        // Fetch foreign keys upfront (used for safe DROP ordering and Section 6 ADD CONSTRAINT)
+        let fk_constraints = if opts.include_structure && !target_tables.is_empty() {
+            self.fetch_export_foreign_keys(ns, &target_tables).await
+        } else {
+            Vec::new()
+        };
+
+        // 3. Optional DROP TABLE (never uses CASCADE; drops children before parents)
+        if opts.include_drop_table && !target_tables.is_empty() {
+            let drop_order = sort_tables_for_drop(&target_tables, &fk_constraints);
+            script.push_str("-- Drop Tables (safe order, without CASCADE)\n");
+            for tbl in drop_order {
+                let tref = TableRef {
+                    database: scope.database.clone(),
+                    schema: Some(ns.to_string()),
+                    table: tbl,
+                };
+                let fq = qualified_table_name(&tref, DatabaseEngine::Postgres);
+                script.push_str(&format!("DROP TABLE IF EXISTS {};\n", fq));
+            }
+            script.push('\n');
+        }
+
+        // 4. CREATE TABLE (with exact types, identity, generated cols, PK / UNIQUE / CHECK / EXCLUDE)
+        if opts.include_structure && !target_tables.is_empty() {
+            script.push_str("-- Tables\n");
+            for tbl in &target_tables {
+                let tref = TableRef {
+                    database: scope.database.clone(),
+                    schema: Some(ns.to_string()),
+                    table: tbl.clone(),
+                };
+                let fq = qualified_table_name(&tref, DatabaseEngine::Postgres);
+                let cols = table_columns.get(tbl).map(|v| v.as_slice()).unwrap_or(&[]);
+
+                let mut items = Vec::with_capacity(cols.len() + 4);
+                for c in cols {
+                    let col_ty = format_pg_column_type(
+                        &c.formatted_type,
+                        &c.typ_type,
+                        &c.typ_schema,
+                        &c.typ_name,
+                        c.elem_typ_type.as_deref(),
+                        c.elem_typ_schema.as_deref(),
+                        c.elem_typ_name.as_deref(),
+                    );
+                    let mut def = format!(
+                        "  {} {}",
+                        quote_ident(&c.name, DatabaseEngine::Postgres),
+                        col_ty
+                    );
+                    if c.not_null {
+                        def.push_str(" NOT NULL");
+                    }
+                    match c.identity_kind.as_str() {
+                        "a" => def.push_str(" GENERATED ALWAYS AS IDENTITY"),
+                        "d" => def.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
+                        _ => {
+                            if c.generated_kind == "s" {
+                                if let Some(ref expr) = c.default_expr {
+                                    def.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", expr));
+                                }
+                            } else if let Some(ref dflt) = c.default_expr {
+                                def.push_str(&format!(" DEFAULT {}", dflt));
+                            }
+                        }
+                    }
+                    items.push(def);
+                }
+
+                // Inline non-FK table constraints (PRIMARY KEY, UNIQUE, CHECK, EXCLUDE)
+                let table_constraints = self.fetch_table_inline_constraints(ns, tbl).await;
+                for (cname, cdef) in table_constraints {
+                    items.push(format!(
+                        "  CONSTRAINT {} {}",
+                        quote_ident(&cname, DatabaseEngine::Postgres),
+                        cdef
+                    ));
+                }
+
+                script.push_str(&format!(
+                    "CREATE TABLE {} (\n{}\n);\n\n",
+                    fq,
+                    items.join(",\n")
+                ));
+
+                // Bind OWNED BY for serial/owned sequences belonging to this table
+                for seq in sequences.iter().filter(|s| {
+                    s.dep_type.as_deref() == Some("a")
+                        && s.owner_table.as_deref() == Some(tbl.as_str())
+                }) {
+                    if let Some(ref owner_col) = seq.owner_column {
+                        script.push_str(&format!(
+                            "ALTER SEQUENCE {}.{} OWNED BY {}.{};\n",
+                            q_ns,
+                            quote_ident(&seq.name, DatabaseEngine::Postgres),
+                            fq,
+                            quote_ident(owner_col, DatabaseEngine::Postgres)
+                        ));
+                    }
+                }
+            }
+            script.push('\n');
+        }
+
+        // 5. Table Data (INSERT INTO, lossless via ::text / bytea hex, skipping generated columns)
+        if opts.include_data && !target_tables.is_empty() {
+            script.push_str("-- Table Data\n");
+            let max_rows = opts.max_rows_per_table.filter(|&n| n > 0);
+            for tbl in &target_tables {
+                let tref = TableRef {
+                    database: scope.database.clone(),
+                    schema: Some(ns.to_string()),
+                    table: tbl.clone(),
+                };
+                let fq = qualified_table_name(&tref, DatabaseEngine::Postgres);
+                let cols = table_columns.get(tbl).map(|v| v.as_slice()).unwrap_or(&[]);
+                let insertable: Vec<&PgExportColumn> = cols
+                    .iter()
+                    .filter(|c| c.generated_kind.is_empty())
+                    .collect();
+                if insertable.is_empty() {
+                    continue;
+                }
+
+                let has_generated_always_identity =
+                    insertable.iter().any(|c| c.identity_kind == "a");
+                let select_exprs: Vec<String> = insertable
+                    .iter()
+                    .map(|c| {
+                        let qc = quote_ident(&c.name, DatabaseEngine::Postgres);
+                        if c.formatted_type == "bytea" {
+                            format!("encode({}, 'hex')::text AS {}", qc, qc)
+                        } else {
+                            format!("{}::text AS {}", qc, qc)
+                        }
+                    })
+                    .collect();
+
+                let mut sel = format!("SELECT {} FROM {}", select_exprs.join(", "), fq);
+                if let Some(limit) = max_rows {
+                    sel.push_str(&format!(" LIMIT {}", limit));
+                }
+
+                let rows = sqlx::query(&sel)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
+
+                if !rows.is_empty() {
+                    let q_cols: Vec<String> = insertable
+                        .iter()
+                        .map(|c| quote_ident(&c.name, DatabaseEngine::Postgres))
+                        .collect();
+                    let overriding = if has_generated_always_identity {
+                        " OVERRIDING SYSTEM VALUE"
+                    } else {
+                        ""
+                    };
+                    for r in &rows {
+                        let vals: Vec<String> = insertable
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| {
+                                let raw: Option<String> = r.try_get(i).ok().flatten();
+                                format_pg_insert_literal(raw.as_deref(), &c.formatted_type)
+                            })
+                            .collect();
+                        script.push_str(&format!(
+                            "INSERT INTO {} ({}){} VALUES ({});\n",
+                            fq,
+                            q_cols.join(", "),
+                            overriding,
+                            vals.join(", ")
+                        ));
+                    }
+                    script.push('\n');
+                }
+            }
+        }
+
+        // 6. Foreign Key Constraints (after CREATE TABLE and INSERT INTO to avoid ordering issues)
+        if opts.include_structure && !fk_constraints.is_empty() {
+            script.push_str("-- Foreign Key Constraints\n");
+            for fk in &fk_constraints {
+                let fq = format!(
+                    "{}.{}",
+                    q_ns,
+                    quote_ident(&fk.table_name, DatabaseEngine::Postgres)
+                );
+                script.push_str(&format!(
+                    "ALTER TABLE ONLY {} ADD CONSTRAINT {} {};\n",
+                    fq,
+                    quote_ident(&fk.constraint_name, DatabaseEngine::Postgres),
+                    fk.definition
+                ));
+            }
+            script.push('\n');
+        }
+
+        // 7. Non-Constraint Indexes (after data load)
+        if opts.include_structure && !target_tables.is_empty() {
+            let idx_defs = self.fetch_export_indexes(ns, &target_tables).await;
+            if !idx_defs.is_empty() {
+                script.push_str("-- Indexes\n");
+                for def in idx_defs {
+                    script.push_str(&ensure_semicolon(&def));
+                    script.push('\n');
+                }
+                script.push('\n');
+            }
+        }
+
+        // 8. Functions & Procedures (before views and triggers)
+        if opts.include_structure && !self.is_cockroach {
+            let func_defs = self
+                .fetch_export_functions(ns, full_schema_export, &target_tables)
+                .await;
+            if !func_defs.is_empty() {
+                script.push_str("-- Functions & Procedures\n");
+                for def in func_defs {
+                    script.push_str(&ensure_semicolon(&def));
+                    script.push_str("\n\n");
+                }
+            }
+        }
+
+        // 9. Views & Materialized Views (on full schema export)
+        if opts.include_structure && full_schema_export {
+            let view_defs = self.fetch_export_views(ns).await;
+            if !view_defs.is_empty() {
+                script.push_str("-- Views\n");
+                for def in view_defs {
+                    script.push_str(&ensure_semicolon(&def));
+                    script.push_str("\n\n");
+                }
+            }
+        }
+
+        // 10. Triggers (after functions & data load so triggers don't fire on dumped rows)
+        if opts.include_structure && !self.is_cockroach && !target_tables.is_empty() {
+            let trig_defs = self.fetch_export_triggers(ns, &target_tables).await;
+            if !trig_defs.is_empty() {
+                script.push_str("-- Triggers\n");
+                for def in trig_defs {
+                    script.push_str(&ensure_semicolon(&def));
+                    script.push('\n');
+                }
+                script.push('\n');
+            }
+        }
+
+        // 11. Sequence Current Values (setval after data load)
+        if (opts.include_structure || opts.include_data) && !sequences.is_empty() {
+            let mut setval_lines = Vec::new();
+            for seq in &sequences {
+                let fq_seq = format!(
+                    "{}.{}",
+                    q_ns,
+                    quote_ident(&seq.name, DatabaseEngine::Postgres)
+                );
+                let q = format!("SELECT last_value::bigint, is_called FROM {}", fq_seq);
+                if let Ok(row) = sqlx::query(&q).fetch_one(&self.pool).await {
+                    let last_val: i64 = row.try_get(0).unwrap_or(seq.start_value);
+                    let is_called: bool = row.try_get(1).unwrap_or(false);
+                    setval_lines.push(format!(
+                        "SELECT pg_catalog.setval({}, {}, {});",
+                        escape_sql_literal(&fq_seq),
+                        last_val,
+                        if is_called { "true" } else { "false" }
+                    ));
+                }
+            }
+            if !setval_lines.is_empty() {
+                script.push_str("-- Sequence Values\n");
+                for line in setval_lines {
+                    script.push_str(&line);
+                    script.push('\n');
+                }
+                script.push('\n');
+            }
+        }
+
+        Ok(())
+    }
+
     fn rows_to_result(
         idx: usize,
         sql: &str,
@@ -1247,5 +1610,763 @@ impl PostgresSession {
             message: format!("Returned {} row(s)", total_fetched),
             is_query: true,
         }
+    }
+
+    async fn fetch_export_columns(
+        &self,
+        ns: &str,
+        table: &str,
+    ) -> AppResult<Vec<PgExportColumn>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                a.attname AS col_name,
+                pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
+                t.typtype::text AS typ_type,
+                tn.nspname AS typ_schema,
+                t.typname AS typ_name,
+                et.typtype::text AS elem_typ_type,
+                etn.nspname AS elem_typ_schema,
+                et.typname AS elem_typ_name,
+                a.attnotnull AS not_null,
+                a.attidentity::text AS identity_kind,
+                a.attgenerated::text AS generated_kind,
+                pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+            JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+            LEFT JOIN pg_catalog.pg_type et
+                ON et.oid = t.typelem AND t.typelem <> 0 AND t.typlen = -1
+            LEFT JOIN pg_catalog.pg_namespace etn ON etn.oid = et.typnamespace
+            LEFT JOIN pg_catalog.pg_attrdef ad
+                ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+            WHERE n.nspname = $1
+              AND c.relname = $2
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            ORDER BY a.attnum ASC
+            "#,
+        )
+        .bind(ns)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| PgExportColumn {
+                name: r.get("col_name"),
+                formatted_type: r.get("formatted_type"),
+                typ_type: r.try_get("typ_type").unwrap_or_default(),
+                typ_schema: r.try_get("typ_schema").unwrap_or_default(),
+                typ_name: r.try_get("typ_name").unwrap_or_default(),
+                elem_typ_type: r.try_get("elem_typ_type").ok().flatten(),
+                elem_typ_schema: r.try_get("elem_typ_schema").ok().flatten(),
+                elem_typ_name: r.try_get("elem_typ_name").ok().flatten(),
+                not_null: r.try_get("not_null").unwrap_or(false),
+                identity_kind: r
+                    .try_get::<String, _>("identity_kind")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                generated_kind: r
+                    .try_get::<String, _>("generated_kind")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                default_expr: r.try_get("default_expr").ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn fetch_custom_type_ddls(
+        &self,
+        ns: &str,
+        full_schema: bool,
+        used_names: &HashSet<String>,
+    ) -> Vec<String> {
+        let q_ns = quote_ident(ns, DatabaseEngine::Postgres);
+        let mut ddls = Vec::new();
+
+        // ENUM types
+        if let Ok(rows) = sqlx::query(
+            r#"
+            SELECT t.typname, ARRAY_AGG(e.enumlabel ORDER BY e.enumsortorder) AS labels
+            FROM pg_catalog.pg_type t
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+            JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+            WHERE n.nspname = $1
+              AND t.typtype = 'e'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend d
+                  WHERE d.objid = t.oid AND d.deptype = 'e'
+              )
+            GROUP BY t.typname
+            ORDER BY t.typname ASC
+            "#,
+        )
+        .bind(ns)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for r in rows {
+                let name: String = r.get("typname");
+                if !full_schema && !used_names.contains(&name) {
+                    continue;
+                }
+                let labels: Vec<String> = r.try_get("labels").unwrap_or_default();
+                let lit_list: Vec<String> = labels.iter().map(|l| escape_sql_literal(l)).collect();
+                ddls.push(format!(
+                    "CREATE TYPE {}.{} AS ENUM ({});",
+                    q_ns,
+                    quote_ident(&name, DatabaseEngine::Postgres),
+                    lit_list.join(", ")
+                ));
+            }
+        }
+
+        // DOMAIN types
+        if let Ok(rows) = sqlx::query(
+            r#"
+            SELECT
+                t.typname,
+                pg_catalog.format_type(t.typbasetype, t.typtypmod) AS base_type,
+                t.typnotnull AS not_null,
+                t.typdefault AS default_expr,
+                (SELECT STRING_AGG(
+                    'CONSTRAINT ' || quote_ident(conname) || ' ' || pg_catalog.pg_get_constraintdef(oid),
+                    ' '
+                ) FROM pg_catalog.pg_constraint WHERE contypid = t.oid) AS constraints
+            FROM pg_catalog.pg_type t
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+            WHERE n.nspname = $1
+              AND t.typtype = 'd'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend d
+                  WHERE d.objid = t.oid AND d.deptype = 'e'
+              )
+            ORDER BY t.typname ASC
+            "#,
+        )
+        .bind(ns)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for r in rows {
+                let name: String = r.get("typname");
+                if !full_schema && !used_names.contains(&name) {
+                    continue;
+                }
+                let base_type: String = r.get("base_type");
+                let not_null: bool = r.try_get("not_null").unwrap_or(false);
+                let default_expr: Option<String> = r.try_get("default_expr").ok().flatten();
+                let constraints: Option<String> = r.try_get("constraints").ok().flatten();
+                let mut stmt = format!(
+                    "CREATE DOMAIN {}.{} AS {}",
+                    q_ns,
+                    quote_ident(&name, DatabaseEngine::Postgres),
+                    base_type
+                );
+                if let Some(d) = default_expr {
+                    stmt.push_str(&format!(" DEFAULT {}", d));
+                }
+                if not_null {
+                    stmt.push_str(" NOT NULL");
+                }
+                if let Some(c) = constraints {
+                    stmt.push_str(&format!(" {}", c));
+                }
+                stmt.push(';');
+                ddls.push(stmt);
+            }
+        }
+
+        // COMPOSITE types
+        if let Ok(rows) = sqlx::query(
+            r#"
+            SELECT
+                t.typname,
+                ARRAY_AGG(
+                    quote_ident(a.attname) || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod)
+                    ORDER BY a.attnum
+                ) AS attrs
+            FROM pg_catalog.pg_type t
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+            JOIN pg_catalog.pg_class c ON c.oid = t.typrelid AND c.relkind = 'c'
+            JOIN pg_catalog.pg_attribute a
+                ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+            WHERE n.nspname = $1
+              AND t.typtype = 'c'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend d
+                  WHERE d.objid = t.oid AND d.deptype = 'e'
+              )
+            GROUP BY t.typname
+            ORDER BY t.typname ASC
+            "#,
+        )
+        .bind(ns)
+        .fetch_all(&self.pool)
+        .await
+        {
+            for r in rows {
+                let name: String = r.get("typname");
+                if !full_schema && !used_names.contains(&name) {
+                    continue;
+                }
+                let attrs: Vec<String> = r.try_get("attrs").unwrap_or_default();
+                if !attrs.is_empty() {
+                    ddls.push(format!(
+                        "CREATE TYPE {}.{} AS (\n  {}\n);",
+                        q_ns,
+                        quote_ident(&name, DatabaseEngine::Postgres),
+                        attrs.join(",\n  ")
+                    ));
+                }
+            }
+        }
+
+        ddls
+    }
+
+    async fn fetch_export_sequences(
+        &self,
+        ns: &str,
+        full_schema: bool,
+        target_set: &HashSet<String>,
+        referenced_defaults: &[String],
+    ) -> Vec<PgExportSequence> {
+        let Ok(rows) = sqlx::query(
+            r#"
+            SELECT
+                sc.relname AS seq_name,
+                pg_catalog.format_type(s.seqtypid, NULL) AS data_type,
+                s.seqstart::bigint AS start_value,
+                s.seqmin::bigint AS min_value,
+                s.seqmax::bigint AS max_value,
+                s.seqincrement::bigint AS increment_by,
+                s.seqcycle AS is_cycle,
+                s.seqcache::bigint AS cache_size,
+                owner_tbl.relname AS owner_table,
+                owner_att.attname AS owner_column,
+                dep.deptype::text AS dep_type
+            FROM pg_catalog.pg_sequence s
+            JOIN pg_catalog.pg_class sc ON sc.oid = s.seqrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = sc.relnamespace
+            LEFT JOIN pg_catalog.pg_depend dep
+                ON dep.objid = sc.oid
+                AND dep.classid = 'pg_catalog.pg_class'::regclass
+                AND dep.refclassid = 'pg_catalog.pg_class'::regclass
+                AND dep.deptype IN ('a', 'i')
+            LEFT JOIN pg_catalog.pg_class owner_tbl ON owner_tbl.oid = dep.refobjid
+            LEFT JOIN pg_catalog.pg_attribute owner_att
+                ON owner_att.attrelid = dep.refobjid AND owner_att.attnum = dep.refobjsubid
+            WHERE n.nspname = $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend d
+                  WHERE d.objid = sc.oid AND d.deptype = 'e'
+              )
+            ORDER BY sc.relname ASC
+            "#,
+        )
+        .bind(ns)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for r in rows {
+            let name: String = r.get("seq_name");
+            let owner_table: Option<String> = r.try_get("owner_table").ok().flatten();
+            if !full_schema {
+                let owned_by_target = owner_table
+                    .as_deref()
+                    .map(|t| target_set.contains(t))
+                    .unwrap_or(false);
+                let referenced_in_default = referenced_defaults
+                    .iter()
+                    .any(|d| d.contains(&name));
+                if !owned_by_target && !referenced_in_default {
+                    continue;
+                }
+            }
+            out.push(PgExportSequence {
+                name,
+                data_type: r.try_get("data_type").unwrap_or_else(|_| "bigint".into()),
+                start_value: r.try_get("start_value").unwrap_or(1),
+                min_value: r.try_get("min_value").unwrap_or(1),
+                max_value: r.try_get("max_value").unwrap_or(i64::MAX),
+                increment_by: r.try_get("increment_by").unwrap_or(1),
+                is_cycle: r.try_get("is_cycle").unwrap_or(false),
+                cache_size: r.try_get("cache_size").unwrap_or(1),
+                owner_table,
+                owner_column: r.try_get("owner_column").ok().flatten(),
+                dep_type: r.try_get("dep_type").ok().flatten(),
+            });
+        }
+        out
+    }
+
+    async fn fetch_table_inline_constraints(
+        &self,
+        ns: &str,
+        table: &str,
+    ) -> Vec<(String, String)> {
+        let Ok(rows) = sqlx::query(
+            r#"
+            SELECT
+                con.conname AS cname,
+                pg_catalog.pg_get_constraintdef(con.oid, true) AS cdef
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = rel.relnamespace
+            WHERE n.nspname = $1
+              AND rel.relname = $2
+              AND con.contype IN ('p', 'u', 'c', 'x')
+            ORDER BY
+              CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'c' THEN 2 ELSE 3 END,
+              con.conname ASC
+            "#,
+        )
+        .bind(ns)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+
+        rows.into_iter()
+            .filter_map(|r| {
+                let cname: String = r.try_get("cname").ok()?;
+                let cdef: String = r.try_get("cdef").ok()?;
+                Some((cname, cdef))
+            })
+            .collect()
+    }
+
+    async fn fetch_export_foreign_keys(
+        &self,
+        ns: &str,
+        tables: &[String],
+    ) -> Vec<PgExportForeignKey> {
+        let Ok(rows) = sqlx::query(
+            r#"
+            SELECT
+                rel.relname AS tbl_name,
+                ref_rel.relname AS ref_tbl_name,
+                con.conname AS cname,
+                pg_catalog.pg_get_constraintdef(con.oid, true) AS cdef
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = rel.relnamespace
+            LEFT JOIN pg_catalog.pg_class ref_rel ON ref_rel.oid = con.confrelid
+            WHERE n.nspname = $1
+              AND rel.relname = ANY($2)
+              AND con.contype = 'f'
+            ORDER BY rel.relname ASC, con.conname ASC
+            "#,
+        )
+        .bind(ns)
+        .bind(tables)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+
+        rows.into_iter()
+            .filter_map(|r| {
+                Some(PgExportForeignKey {
+                    table_name: r.try_get("tbl_name").ok()?,
+                    ref_table_name: r.try_get("ref_tbl_name").ok().flatten(),
+                    constraint_name: r.try_get("cname").ok()?,
+                    definition: r.try_get("cdef").ok()?,
+                })
+            })
+            .collect()
+    }
+
+    async fn fetch_export_indexes(&self, ns: &str, tables: &[String]) -> Vec<String> {
+        let Ok(rows) = sqlx::query(
+            r#"
+            SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS idx_def
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace
+            JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+            WHERE n.nspname = $1
+              AND tc.relname = ANY($2)
+              AND NOT i.indisprimary
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_constraint con
+                  WHERE con.conindid = i.indexrelid
+              )
+            ORDER BY tc.relname ASC, ic.relname ASC
+            "#,
+        )
+        .bind(ns)
+        .bind(tables)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+
+        rows.into_iter()
+            .filter_map(|r| r.try_get::<String, _>("idx_def").ok())
+            .collect()
+    }
+
+    async fn fetch_export_functions(
+        &self,
+        ns: &str,
+        full_schema: bool,
+        tables: &[String],
+    ) -> Vec<String> {
+        let rows = if full_schema {
+            sqlx::query(
+                r#"
+                SELECT pg_catalog.pg_get_functiondef(p.oid) AS func_def
+                FROM pg_catalog.pg_proc p
+                JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+                WHERE n.nspname = $1
+                  AND p.prokind IN ('f', 'p')
+                  AND l.lanname NOT IN ('internal', 'c')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_depend d
+                      WHERE d.objid = p.oid AND d.deptype = 'e'
+                  )
+                ORDER BY p.proname ASC, p.oid ASC
+                "#,
+            )
+            .bind(ns)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                SELECT DISTINCT pg_catalog.pg_get_functiondef(p.oid) AS func_def
+                FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+                JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+                JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
+                JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+                WHERE cn.nspname = $1
+                  AND c.relname = ANY($2)
+                  AND NOT t.tgisinternal
+                  AND pn.nspname = $1
+                  AND p.prokind IN ('f', 'p')
+                  AND l.lanname NOT IN ('internal', 'c')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_depend d
+                      WHERE d.objid = p.oid AND d.deptype = 'e'
+                  )
+                "#,
+            )
+            .bind(ns)
+            .bind(tables)
+            .fetch_all(&self.pool)
+            .await
+        };
+
+        let Ok(rows) = rows else {
+            return Vec::new();
+        };
+
+        rows.into_iter()
+            .filter_map(|r| r.try_get::<String, _>("func_def").ok())
+            .collect()
+    }
+
+    async fn fetch_export_views(&self, ns: &str) -> Vec<String> {
+        let q_ns = quote_ident(ns, DatabaseEngine::Postgres);
+        let Ok(rows) = sqlx::query(
+            r#"
+            SELECT
+                c.relname AS view_name,
+                c.relkind::text AS kind,
+                pg_catalog.pg_get_viewdef(c.oid, true) AS view_def
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relkind IN ('v', 'm')
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend d
+                  WHERE d.objid = c.oid AND d.deptype = 'e'
+              )
+            ORDER BY c.oid ASC
+            "#,
+        )
+        .bind(ns)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+
+        rows.into_iter()
+            .filter_map(|r| {
+                let name: String = r.try_get("view_name").ok()?;
+                let kind: String = r.try_get("kind").ok()?;
+                let def: String = r.try_get("view_def").ok()?;
+                let fq = format!("{}.{}", q_ns, quote_ident(&name, DatabaseEngine::Postgres));
+                if kind == "m" {
+                    Some(format!("CREATE MATERIALIZED VIEW {} AS\n{}", fq, def.trim()))
+                } else {
+                    Some(format!("CREATE OR REPLACE VIEW {} AS\n{}", fq, def.trim()))
+                }
+            })
+            .collect()
+    }
+
+    async fn fetch_export_triggers(&self, ns: &str, tables: &[String]) -> Vec<String> {
+        let Ok(rows) = sqlx::query(
+            r#"
+            SELECT pg_catalog.pg_get_triggerdef(t.oid, true) AS trig_def
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = ANY($2)
+              AND NOT t.tgisinternal
+            ORDER BY c.relname ASC, t.tgname ASC
+            "#,
+        )
+        .bind(ns)
+        .bind(tables)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+
+        rows.into_iter()
+            .filter_map(|r| r.try_get::<String, _>("trig_def").ok())
+            .collect()
+    }
+}
+
+struct PgExportColumn {
+    name: String,
+    formatted_type: String,
+    typ_type: String,
+    typ_schema: String,
+    typ_name: String,
+    elem_typ_type: Option<String>,
+    elem_typ_schema: Option<String>,
+    elem_typ_name: Option<String>,
+    not_null: bool,
+    identity_kind: String,
+    generated_kind: String,
+    default_expr: Option<String>,
+}
+
+struct PgExportSequence {
+    name: String,
+    data_type: String,
+    start_value: i64,
+    min_value: i64,
+    max_value: i64,
+    increment_by: i64,
+    is_cycle: bool,
+    cache_size: i64,
+    owner_table: Option<String>,
+    owner_column: Option<String>,
+    dep_type: Option<String>,
+}
+
+struct PgExportForeignKey {
+    table_name: String,
+    ref_table_name: Option<String>,
+    constraint_name: String,
+    definition: String,
+}
+
+fn format_pg_column_type(
+    formatted_type: &str,
+    typ_type: &str,
+    typ_schema: &str,
+    typ_name: &str,
+    elem_typ_type: Option<&str>,
+    elem_typ_schema: Option<&str>,
+    elem_typ_name: Option<&str>,
+) -> String {
+    if typ_schema != "pg_catalog" && matches!(typ_type, "e" | "d" | "c") {
+        return format!(
+            "{}.{}",
+            quote_ident(typ_schema, DatabaseEngine::Postgres),
+            quote_ident(typ_name, DatabaseEngine::Postgres)
+        );
+    }
+    if let (Some(et), Some(es), Some(en)) = (elem_typ_type, elem_typ_schema, elem_typ_name) {
+        if es != "pg_catalog" && matches!(et, "e" | "d" | "c") {
+            return format!(
+                "{}.{}[]",
+                quote_ident(es, DatabaseEngine::Postgres),
+                quote_ident(en, DatabaseEngine::Postgres)
+            );
+        }
+    }
+    formatted_type.to_string()
+}
+
+fn format_pg_insert_literal(val: Option<&str>, formatted_type: &str) -> String {
+    let Some(s) = val else {
+        return "NULL".to_string();
+    };
+    if formatted_type == "bytea" {
+        return format!("'\\x{}'::bytea", s);
+    }
+    if formatted_type == "boolean" {
+        return if s == "t" || s.eq_ignore_ascii_case("true") {
+            "TRUE".to_string()
+        } else {
+            "FALSE".to_string()
+        };
+    }
+    let is_numeric = matches!(
+        formatted_type,
+        "smallint" | "integer" | "bigint" | "real" | "double precision" | "numeric"
+    ) || formatted_type.starts_with("numeric(");
+    if is_numeric {
+        let low = s.to_ascii_lowercase();
+        if low == "nan" || low == "infinity" || low == "-infinity" {
+            return escape_sql_literal(s);
+        }
+        return s.to_string();
+    }
+    escape_sql_literal(s)
+}
+
+fn ensure_semicolon(sql: &str) -> String {
+    let trimmed = sql.trim_end();
+    if trimmed.ends_with(';') {
+        trimmed.to_string()
+    } else {
+        format!("{};", trimmed)
+    }
+}
+
+/// Orders tables so child tables referencing parent tables via FK are dropped first (without CASCADE).
+fn sort_tables_for_drop(tables: &[String], fks: &[PgExportForeignKey]) -> Vec<String> {
+    let table_set: HashSet<&str> = tables.iter().map(|s| s.as_str()).collect();
+    // Edge: parent -> child means child must be dropped before parent.
+    let mut in_degree: HashMap<&str, usize> = tables.iter().map(|t| (t.as_str(), 0)).collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for fk in fks {
+        let child = fk.table_name.as_str();
+        if let Some(parent) = fk.ref_table_name.as_deref() {
+            if parent != child && table_set.contains(child) && table_set.contains(parent) {
+                dependents.entry(child).or_default().push(parent);
+                *in_degree.entry(parent).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut queue: std::collections::VecDeque<&str> = tables
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|t| in_degree.get(t).copied().unwrap_or(0) == 0)
+        .collect();
+    let mut ordered = Vec::with_capacity(tables.len());
+    let mut visited = HashSet::new();
+
+    while let Some(t) = queue.pop_front() {
+        if !visited.insert(t) {
+            continue;
+        }
+        ordered.push(t.to_string());
+        if let Some(parents) = dependents.get(t) {
+            for &p in parents {
+                if let Some(deg) = in_degree.get_mut(p) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // Append any cyclic tables in original order
+    for t in tables {
+        if !visited.contains(t.as_str()) {
+            ordered.push(t.clone());
+        }
+    }
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_enum_and_array_types_with_schema() {
+        assert_eq!(
+            format_pg_column_type("status_rumah", "e", "rtlh", "status_rumah", None, None, None),
+            "\"rtlh\".\"status_rumah\""
+        );
+        assert_eq!(
+            format_pg_column_type(
+                "status_rumah[]",
+                "b",
+                "rtlh",
+                "_status_rumah",
+                Some("e"),
+                Some("rtlh"),
+                Some("status_rumah")
+            ),
+            "\"rtlh\".\"status_rumah\"[]"
+        );
+        assert_eq!(
+            format_pg_column_type("character varying(255)", "b", "pg_catalog", "varchar", None, None, None),
+            "character varying(255)"
+        );
+    }
+
+    #[test]
+    fn formats_pg_insert_literals_correctly() {
+        assert_eq!(format_pg_insert_literal(None, "text"), "NULL");
+        assert_eq!(format_pg_insert_literal(Some("t"), "boolean"), "TRUE");
+        assert_eq!(format_pg_insert_literal(Some("f"), "boolean"), "FALSE");
+        assert_eq!(format_pg_insert_literal(Some("42"), "integer"), "42");
+        assert_eq!(format_pg_insert_literal(Some("12.34"), "numeric(10,2)"), "12.34");
+        assert_eq!(format_pg_insert_literal(Some("NaN"), "numeric"), "'NaN'");
+        assert_eq!(format_pg_insert_literal(Some("deadbeef"), "bytea"), "'\\xdeadbeef'::bytea");
+        assert_eq!(format_pg_insert_literal(Some("layak"), "\"rtlh\".\"status_rumah\""), "'layak'");
+        assert_eq!(format_pg_insert_literal(Some("O'Brien"), "text"), "'O''Brien'");
+    }
+
+    #[test]
+    fn sorts_child_tables_before_parent_for_safe_drop() {
+        let tables = vec!["parents".into(), "children".into(), "grandchildren".into()];
+        let fks = vec![
+            PgExportForeignKey {
+                table_name: "children".into(),
+                ref_table_name: Some("parents".into()),
+                constraint_name: "fk_child_parent".into(),
+                definition: String::new(),
+            },
+            PgExportForeignKey {
+                table_name: "grandchildren".into(),
+                ref_table_name: Some("children".into()),
+                constraint_name: "fk_grand_child".into(),
+                definition: String::new(),
+            },
+        ];
+        assert_eq!(
+            sort_tables_for_drop(&tables, &fks),
+            vec!["grandchildren", "children", "parents"]
+        );
     }
 }

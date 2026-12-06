@@ -19,35 +19,86 @@ use crate::models::{
 use crate::query::split_sql_statements;
 use crate::security::{CredentialVault, SecretKind, validate_safe_file_path};
 
-/// Detects installed official CLI backup/restore utilities on the host OS (Spec Section 10).
-pub async fn detect_native_tools() -> Vec<NativeToolStatus> {
-    let candidates = ["mysqldump", "mysql", "pg_dump", "pg_restore", "psql"];
-    let mut results = Vec::with_capacity(candidates.len());
+/// Resolves a native CLI binary by checking PATH first, then standard Windows install directories.
+async fn resolve_native_tool(bin: &str) -> Option<(String, String)> {
+    let mut candidates: Vec<String> = vec![bin.to_string()];
 
-    for bin in candidates {
-        let check = Command::new(bin)
+    #[cfg(target_os = "windows")]
+    {
+        let exe = format!("{}.exe", bin);
+        let program_dirs = [
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+            std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into()),
+        ];
+        for pf in &program_dirs {
+            let base = std::path::Path::new(pf);
+            if matches!(bin, "pg_dump" | "pg_restore" | "psql") {
+                if let Ok(entries) = std::fs::read_dir(base.join("PostgreSQL")) {
+                    let mut vers: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+                    // Prefer newest PostgreSQL version first
+                    vers.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+                    for entry in vers {
+                        let p = entry.path().join("bin").join(&exe);
+                        if p.is_file() {
+                            candidates.push(p.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            } else if matches!(bin, "mysqldump" | "mysql") {
+                for vendor in ["MySQL", "MariaDB"] {
+                    if let Ok(entries) = std::fs::read_dir(base.join(vendor)) {
+                        for entry in entries.filter_map(|e| e.ok()) {
+                            let p = entry.path().join("bin").join(&exe);
+                            if p.is_file() {
+                                candidates.push(p.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for candidate in candidates {
+        let check = Command::new(&candidate)
             .arg("--version")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
             .await;
 
-        match check {
-            Ok(out) if out.status.success() => {
+        if let Ok(out) = check {
+            if out.status.success() {
                 let ver = String::from_utf8_lossy(&out.stdout)
                     .lines()
                     .next()
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                return Some((candidate, ver));
+            }
+        }
+    }
+
+    None
+}
+
+/// Detects installed official CLI backup/restore utilities on the host OS (Spec Section 10).
+pub async fn detect_native_tools() -> Vec<NativeToolStatus> {
+    let candidates = ["mysqldump", "mysql", "pg_dump", "pg_restore", "psql"];
+    let mut results = Vec::with_capacity(candidates.len());
+
+    for bin in candidates {
+        match resolve_native_tool(bin).await {
+            Some((path, ver)) => {
                 results.push(NativeToolStatus {
                     name: bin.to_string(),
                     available: true,
                     version: Some(ver),
-                    binary_path: Some(bin.to_string()),
+                    binary_path: Some(path),
                 });
             }
-            _ => {
+            None => {
                 results.push(NativeToolStatus {
                     name: bin.to_string(),
                     available: false,
@@ -59,17 +110,6 @@ pub async fn detect_native_tools() -> Vec<NativeToolStatus> {
     }
 
     results
-}
-
-async fn is_tool_available(bin: &str) -> bool {
-    Command::new(bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Runs a database backup using either official native CLI utilities (`mysqldump` / `pg_dump`)
@@ -101,11 +141,26 @@ pub async fn run_backup(
 
     let db_password = vault.get_secret(&session.profile.id, SecretKind::DbPassword)?;
 
-    let (raw_dump, method_used, consistency_note) = match engine {
-        DatabaseEngine::Mysql | DatabaseEngine::Mariadb
-            if req.prefer_native_cli && !db_name.is_empty() && is_tool_available("mysqldump").await =>
-        {
-            let mut cmd = Command::new("mysqldump");
+    let mysqldump_bin = if matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb)
+        && req.prefer_native_cli
+        && !db_name.is_empty()
+    {
+        resolve_native_tool("mysqldump").await.map(|(p, _)| p)
+    } else {
+        None
+    };
+    let pg_dump_bin = if engine == DatabaseEngine::Postgres
+        && req.prefer_native_cli
+        && !db_name.is_empty()
+    {
+        resolve_native_tool("pg_dump").await.map(|(p, _)| p)
+    } else {
+        None
+    };
+
+    let (raw_dump, method_used, consistency_note) = match (engine, mysqldump_bin, pg_dump_bin) {
+        (DatabaseEngine::Mysql | DatabaseEngine::Mariadb, Some(bin), _) => {
+            let mut cmd = Command::new(&bin);
             cmd.arg("-h")
                 .arg(&effective_host)
                 .arg("-P")
@@ -153,10 +208,8 @@ pub async fn run_backup(
                 "Consistent InnoDB point-in-time snapshot via --single-transaction.".to_string(),
             )
         }
-        DatabaseEngine::Postgres
-            if req.prefer_native_cli && !db_name.is_empty() && is_tool_available("pg_dump").await =>
-        {
-            let mut cmd = Command::new("pg_dump");
+        (DatabaseEngine::Postgres, _, Some(bin)) => {
+            let mut cmd = Command::new(&bin);
             cmd.arg("-h")
                 .arg(&effective_host)
                 .arg("-p")
@@ -219,8 +272,8 @@ pub async fn run_backup(
                     &SchemaExportOptions {
                         include_structure: req.include_structure,
                         include_data: req.include_data,
-                        include_drop_table: true,
-                        max_rows_per_table: Some(100_000),
+                        include_drop_table: false,
+                        max_rows_per_table: None,
                     },
                 )
                 .await?;
@@ -364,10 +417,9 @@ pub async fn run_restore(
 
     // Option 1: Native CLI restore when requested and available
     if req.prefer_native_cli && !target_db.is_empty() {
-        if matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb)
-            && is_tool_available("mysql").await
-        {
-            let mut cmd = Command::new("mysql");
+        if matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb) {
+            if let Some((mysql_bin, _)) = resolve_native_tool("mysql").await {
+                let mut cmd = Command::new(&mysql_bin);
             cmd.arg("-h")
                 .arg(&effective_host)
                 .arg("-P")
@@ -403,17 +455,19 @@ pub async fn run_restore(
                 )
                 .with_detail(String::from_utf8_lossy(&out.stderr).to_string()));
             }
-            let stmt_est = String::from_utf8_lossy(&sql_bytes).matches(';').count();
-            return Ok(RestoreResult {
-                method_used: "Native CLI (mysql)".to_string(),
-                statements_executed: stmt_est.max(1),
-                duration_ms: start.elapsed().as_millis() as u64,
-                warnings: Vec::new(),
-            });
+                let stmt_est = String::from_utf8_lossy(&sql_bytes).matches(';').count();
+                return Ok(RestoreResult {
+                    method_used: "Native CLI (mysql)".to_string(),
+                    statements_executed: stmt_est.max(1),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    warnings: Vec::new(),
+                });
+            }
         }
 
-        if engine == DatabaseEngine::Postgres && is_tool_available("psql").await {
-            let mut cmd = Command::new("psql");
+        if engine == DatabaseEngine::Postgres {
+            if let Some((psql_bin, _)) = resolve_native_tool("psql").await {
+                let mut cmd = Command::new(&psql_bin);
             cmd.arg("-h")
                 .arg(&effective_host)
                 .arg("-p")
@@ -452,13 +506,14 @@ pub async fn run_restore(
                 )
                 .with_detail(String::from_utf8_lossy(&out.stderr).to_string()));
             }
-            let stmt_est = String::from_utf8_lossy(&sql_bytes).matches(';').count();
-            return Ok(RestoreResult {
-                method_used: "Native CLI (psql)".to_string(),
-                statements_executed: stmt_est.max(1),
-                duration_ms: start.elapsed().as_millis() as u64,
-                warnings: Vec::new(),
-            });
+                let stmt_est = String::from_utf8_lossy(&sql_bytes).matches(';').count();
+                return Ok(RestoreResult {
+                    method_used: "Native CLI (psql)".to_string(),
+                    statements_executed: stmt_est.max(1),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    warnings: Vec::new(),
+                });
+            }
         }
     }
 

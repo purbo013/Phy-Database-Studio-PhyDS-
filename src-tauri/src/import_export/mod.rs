@@ -672,14 +672,20 @@ pub async fn execute_rich_export(
     let engine = session.profile.engine;
     let fmt = req.format.trim().to_lowercase();
 
-    let target_tables = if !req.tables.is_empty() {
-        req.tables.clone()
-    } else {
+    let all_schema_tables: Option<Vec<String>> = if req.tables.is_empty() || fmt == "sql_dump" {
         let objs = session
             .driver_session
             .list_objects(req.database.as_deref(), req.schema.as_deref())
             .await?;
-        objs.tables.into_iter().map(|t| t.name).collect()
+        Some(objs.tables.into_iter().map(|t| t.name).collect())
+    } else {
+        None
+    };
+
+    let target_tables = if !req.tables.is_empty() {
+        req.tables.clone()
+    } else {
+        all_schema_tables.clone().unwrap_or_default()
     };
 
     if target_tables.is_empty() {
@@ -688,11 +694,23 @@ pub async fn execute_rich_export(
         ));
     }
 
+    let is_full_schema = match &all_schema_tables {
+        Some(all) => {
+            !all.is_empty()
+                && all.len() == target_tables.len()
+                && all.iter().all(|t| target_tables.contains(t))
+        }
+        None => false,
+    };
+
     let base_label = if target_tables.len() == 1 {
         target_tables[0].clone()
     } else {
-        req.database
-            .clone()
+        req.schema
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| req.database.clone())
             .unwrap_or_else(|| "database_export".to_string())
     };
 
@@ -703,13 +721,17 @@ pub async fn execute_rich_export(
                 &ExportScope {
                     database: req.database.clone(),
                     schema: req.schema.clone(),
-                    tables: target_tables,
+                    tables: if is_full_schema {
+                        Vec::new()
+                    } else {
+                        target_tables
+                    },
                 },
                 &SchemaExportOptions {
                     include_structure: req.include_structure,
                     include_data: req.include_data,
                     include_drop_table: req.include_drop_table,
-                    max_rows_per_table: req.max_rows_per_table,
+                    max_rows_per_table: req.max_rows_per_table.filter(|&n| n > 0),
                 },
             )
             .await?;
