@@ -69,6 +69,8 @@ export interface ConnectionProfile {
   queryTimeoutSecs: number;
   readOnly: boolean;
   confirmDestructive: boolean;
+  requiresVpn: boolean;
+  notes?: string | null;
   ssh: SshConfig;
   httpTunnel?: HttpTunnelConfig;
   options: Record<string, string>;
@@ -104,6 +106,8 @@ export interface ConnectionInput {
   queryTimeoutSecs?: number | null;
   readOnly: boolean;
   confirmDestructive: boolean;
+  requiresVpn?: boolean | null;
+  notes?: string | null;
   ssh: SshConfig;
   sshPassword?: string | null;
   sshPassphrase?: string | null;

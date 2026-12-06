@@ -111,6 +111,8 @@ function defaultDraft(): ConnectionInput {
     queryTimeoutSecs: 30,
     readOnly: false,
     confirmDestructive: true,
+    requiresVpn: false,
+    notes: '',
     ssh: {
       enabled: false,
       host: '',
@@ -170,6 +172,8 @@ watch(
         queryTimeoutSecs: prof.queryTimeoutSecs,
         readOnly: prof.readOnly,
         confirmDestructive: prof.confirmDestructive,
+        requiresVpn: prof.requiresVpn ?? false,
+        notes: prof.notes ?? '',
         ssh: { ...prof.ssh },
         sshPassword: '',
         sshPassphrase: '',
@@ -523,7 +527,7 @@ function copyErrorDetail() {
             </div>
           </div>
 
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-3">
             <div class="flex items-center gap-2">
               <span class="text-slate-500">Badge Color:</span>
               <button
@@ -536,10 +540,19 @@ function copyErrorDetail() {
                 @click="form.color = c"
               />
             </div>
-            <label class="inline-flex items-center gap-2 cursor-pointer">
-              <input v-model="form.isFavorite" type="checkbox" class="rounded border-slate-600" />
-              <span>Pin to Favorites</span>
-            </label>
+            <div class="flex items-center gap-4">
+              <label
+                class="inline-flex items-center gap-1.5 cursor-pointer"
+                title="Show a VPN badge in the connection list as a reminder to connect VPN first"
+              >
+                <input v-model="form.requiresVpn" type="checkbox" class="rounded border-slate-600" />
+                <span class="font-medium text-amber-600 dark:text-amber-400">Requires VPN</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input v-model="form.isFavorite" type="checkbox" class="rounded border-slate-600" />
+                <span>Pin to Favorites</span>
+              </label>
+            </div>
           </div>
 
           <!-- SQLite File Picker -->
@@ -642,6 +655,18 @@ function copyErrorDetail() {
               </div>
             </div>
           </template>
+
+          <div>
+            <label class="block font-medium mb-1 text-slate-600 dark:text-slate-300">
+              Notes / Description <span class="text-[11px] font-normal text-slate-400">(Optional)</span>
+            </label>
+            <textarea
+              v-model="form.notes"
+              rows="2"
+              placeholder="e.g. Connect FortiClient VPN before opening, PIC: Infra team, read-only replica"
+              class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-1.5 text-xs focus:outline-none focus:border-blue-500 resize-y"
+            />
+          </div>
         </template>
 
         <!-- SSH TUNNEL TAB -->

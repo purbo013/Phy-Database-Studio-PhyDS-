@@ -140,6 +140,8 @@ impl SessionManager {
             query_timeout_secs: input.query_timeout_secs.unwrap_or(30),
             read_only: input.read_only,
             confirm_destructive: input.confirm_destructive,
+            requires_vpn: input.requires_vpn.unwrap_or(false),
+            notes: input.notes.clone(),
             ssh: input.ssh.clone(),
             http_tunnel,
             options: input.options.clone().unwrap_or_default(),

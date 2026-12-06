@@ -2011,6 +2011,8 @@ async fn export_connections_encrypted_internal(
                 query_timeout_secs: Some(p.query_timeout_secs),
                 read_only: p.read_only,
                 confirm_destructive: p.confirm_destructive,
+                requires_vpn: Some(p.requires_vpn),
+                notes: p.notes,
                 ssh: p.ssh,
                 ssh_password,
                 ssh_passphrase,

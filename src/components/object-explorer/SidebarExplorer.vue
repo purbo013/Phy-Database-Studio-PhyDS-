@@ -165,6 +165,8 @@ function profileMatchesSelf(p: ConnectionProfile): boolean {
     has(p.filePath) ||
     has(p.defaultDatabase) ||
     has(p.username) ||
+    has(p.notes) ||
+    (p.requiresVpn && has('vpn')) ||
     (p.ssh?.enabled && (has('ssh') || has(p.ssh.host)))
   );
 }
@@ -761,6 +763,13 @@ async function confirmDeleteNow() {
               <div class="truncate font-medium flex items-center gap-1">
                 <span class="truncate">{{ prof.name }}</span>
                 <span
+                  v-if="prof.requiresVpn"
+                  :title="prof.notes ? `VPN Required — ${prof.notes}` : 'VPN Required before connecting'"
+                  class="px-1 py-0 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 text-[9px] font-bold uppercase shrink-0"
+                >
+                  VPN
+                </span>
+                <span
                   v-if="connStore.failedConnections[prof.id] && !sessionForProfile(prof.id)"
                   :title="connStore.failedConnections[prof.id].message"
                   class="px-1 py-0 rounded bg-rose-500/15 text-rose-500 text-[9px] font-bold uppercase shrink-0"
@@ -812,6 +821,13 @@ async function confirmDeleteNow() {
                 <span v-if="prof.engine === 'sqlite'" class="truncate">· {{ (prof.filePath ?? '').split(/[\\/]/).pop() }}</span>
                 <span v-else-if="prof.ssh?.enabled" class="truncate">· {{ prof.ssh.host }}</span>
                 <span v-else class="truncate">· {{ prof.host }}:{{ prof.port }}</span>
+              </div>
+              <div
+                v-if="prof.notes"
+                class="truncate text-[10px] text-slate-500 dark:text-slate-400/90 mt-0.5"
+                :title="prof.notes"
+              >
+                {{ prof.notes }}
               </div>
               <div
                 v-if="connectionTab === 'failed' && connStore.failedConnections[prof.id]"

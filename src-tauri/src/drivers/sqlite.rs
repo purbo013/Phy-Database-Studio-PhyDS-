@@ -862,6 +862,8 @@ mod tests {
             query_timeout_secs: 15,
             read_only: false,
             confirm_destructive: true,
+            requires_vpn: false,
+            notes: None,
             ssh: SshConfig::default(),
             http_tunnel: crate::models::HttpTunnelConfig::default(),
             options: HashMap::new(),

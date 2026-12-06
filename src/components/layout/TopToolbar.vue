@@ -376,41 +376,11 @@ async function handleRollbackTx() {
         </button>
       </template>
 
-      <button
-        type="button"
-        class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 font-medium"
-        title="Schema Compare, Data Compare & Synchronization SQL Generator"
-        @click="
-          workspaceStore.openCompareTab(
-            connStore.activeSessionId,
-            connStore.activeDatabase,
-          )
-        "
-      >
-        <GitCompare class="w-3.5 h-3.5 text-indigo-500" />
-        <span>Compare</span>
-      </button>
-
-      <button
-        type="button"
-        class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 font-medium"
-        title="Cross-engine data transfer & type mapping"
-        @click="
-          workspaceStore.openTransferTab(
-            connStore.activeSessionId,
-            connStore.activeDatabase,
-          )
-        "
-      >
-        <ArrowLeftRight class="w-3.5 h-3.5 text-teal-500" />
-        <span>Transfer</span>
-      </button>
-
-      <!-- Grouped Tools Dropdown (ERD, Monitor, Users, Begin Tx) -->
-      <div v-if="connStore.activeSession" ref="toolsMenuRef" class="relative">
+      <!-- Grouped Tools Dropdown (Compare, Transfer, ERD, Monitor, Users, Tx & Maintenance) -->
+      <div ref="toolsMenuRef" class="relative">
         <button
           type="button"
-          title="Tools (ERD, Monitor, Users, Transaction)"
+          title="Tools (Compare, Transfer, ERD, Monitor, Users, Transaction)"
           class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
           @click.stop="toolsMenuOpen = !toolsMenuOpen"
         >
@@ -421,117 +391,203 @@ async function handleRollbackTx() {
 
         <div
           v-if="toolsMenuOpen"
-          class="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-xl py-1 z-50 text-xs"
+          class="absolute right-0 mt-1.5 w-72 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-xl py-1.5 z-50 text-xs"
         >
           <button
             type="button"
-            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-            title="Entity-Relationship Diagram (ERD)"
+            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+            title="Schema Compare, Data Compare & Synchronization SQL Generator"
             @click="
               toolsMenuOpen = false;
-              workspaceStore.openErdTab(
-                connStore.activeSession.sessionId,
+              workspaceStore.openCompareTab(
+                connStore.activeSessionId,
                 connStore.activeDatabase,
-                connStore.activeSchema,
               );
             "
           >
-            <Network class="w-3.5 h-3.5 text-cyan-500 shrink-0" />
-            <span>ERD</span>
+            <GitCompare class="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+            <div class="min-w-0">
+              <div class="font-medium leading-tight">Compare</div>
+              <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                Compare schemas, table data &amp; sync SQL
+              </div>
+            </div>
           </button>
 
           <button
             type="button"
-            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-            title="Server Process Monitor & Storage Metrics"
+            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+            title="Cross-engine data transfer & type mapping"
             @click="
               toolsMenuOpen = false;
-              workspaceStore.openMonitoringTab(
-                connStore.activeSession.sessionId,
-                connStore.activeSession.profileName,
+              workspaceStore.openTransferTab(
+                connStore.activeSessionId,
                 connStore.activeDatabase,
               );
             "
           >
-            <Activity class="w-3.5 h-3.5 text-purple-400 shrink-0" />
-            <span>Monitor</span>
+            <ArrowLeftRight class="w-4 h-4 text-teal-500 shrink-0 mt-0.5" />
+            <div class="min-w-0">
+              <div class="font-medium leading-tight">Transfer</div>
+              <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                Migrate tables across connections or engines
+              </div>
+            </div>
           </button>
 
-          <button
-            v-if="connStore.activeSession.capabilities.supportsUsersRoles"
-            type="button"
-            class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-            title="Database Users, Roles & Permissions"
-            @click="
-              toolsMenuOpen = false;
-              workspaceStore.openUsersTab(
-                connStore.activeSession.sessionId,
-                connStore.activeSession.profileName,
-                connStore.activeDatabase,
-              );
-            "
-          >
-            <Shield class="w-3.5 h-3.5 text-rose-400 shrink-0" />
-            <span>Users</span>
-          </button>
+          <template v-if="connStore.activeSession">
+            <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
 
-          <template v-if="connStore.activeSession.capabilities.supportsTransactions && !connStore.activeSession.inTransaction">
+            <button
+              type="button"
+              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+              title="Entity-Relationship Diagram (ERD)"
+              @click="
+                toolsMenuOpen = false;
+                workspaceStore.openErdTab(
+                  connStore.activeSession.sessionId,
+                  connStore.activeDatabase,
+                  connStore.activeSchema,
+                );
+              "
+            >
+              <Network class="w-4 h-4 text-cyan-500 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">ERD</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Visualize table relations &amp; foreign keys
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+              title="Server Process Monitor & Storage Metrics"
+              @click="
+                toolsMenuOpen = false;
+                workspaceStore.openMonitoringTab(
+                  connStore.activeSession.sessionId,
+                  connStore.activeSession.profileName,
+                  connStore.activeDatabase,
+                );
+              "
+            >
+              <Activity class="w-4 h-4 text-purple-400 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Monitor</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Inspect running queries, processes &amp; storage
+                </div>
+              </div>
+            </button>
+
+            <button
+              v-if="connStore.activeSession.capabilities.supportsUsersRoles"
+              type="button"
+              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+              title="Database Users, Roles & Permissions"
+              @click="
+                toolsMenuOpen = false;
+                workspaceStore.openUsersTab(
+                  connStore.activeSession.sessionId,
+                  connStore.activeSession.profileName,
+                  connStore.activeDatabase,
+                );
+              "
+            >
+              <Shield class="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Users</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Manage database accounts &amp; privileges
+                </div>
+              </div>
+            </button>
+
+            <template v-if="connStore.activeSession.capabilities.supportsTransactions && !connStore.activeSession.inTransaction">
+              <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+              <button
+                type="button"
+                class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-start gap-2.5"
+                title="Start Manual Transaction"
+                @click="
+                  toolsMenuOpen = false;
+                  handleBeginTx();
+                "
+              >
+                <Play class="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div class="min-w-0">
+                  <div class="font-medium leading-tight">Begin Tx</div>
+                  <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                    Start manual transaction with Commit/Rollback
+                  </div>
+                </div>
+              </button>
+            </template>
+
             <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
             <button
               type="button"
-              class="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-              title="Start Manual Transaction"
-              @click="
-                toolsMenuOpen = false;
-                handleBeginTx();
-              "
+              :disabled="!isTableSelected"
+              class="w-full px-3 py-2 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-start gap-2.5"
+              @click="requestToolAction('truncate_table')"
             >
-              <Play class="w-3.5 h-3.5 text-amber-500 shrink-0" />
-              <span>Begin Tx</span>
+              <Eraser class="w-4 h-4 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Truncate Table</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Remove all rows, keep table structure
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              :disabled="isTableSelected || !connStore.activeDatabase"
+              class="w-full px-3 py-2 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-start gap-2.5"
+              @click="requestToolAction('empty_database')"
+            >
+              <Eraser class="w-4 h-4 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Empty Database</div>
+                <div class="text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                  Drop all tables &amp; views in active database
+                </div>
+              </div>
+            </button>
+
+            <button
+              v-if="isTableSelected"
+              type="button"
+              class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 flex items-start gap-2.5"
+              @click="requestToolAction('table')"
+            >
+              <Trash2 class="w-4 h-4 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Delete Table</div>
+                <div class="text-[10px] text-rose-400/80 leading-tight mt-0.5">
+                  Permanently drop selected table
+                </div>
+              </div>
+            </button>
+
+            <button
+              v-else
+              type="button"
+              :disabled="!connStore.activeDatabase || !connStore.activeSession.capabilities.supportsDatabases"
+              class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-start gap-2.5"
+              @click="requestToolAction('database')"
+            >
+              <Trash2 class="w-4 h-4 shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <div class="font-medium leading-tight">Delete Database</div>
+                <div class="text-[10px] text-rose-400/80 leading-tight mt-0.5">
+                  Permanently drop active database
+                </div>
+              </div>
             </button>
           </template>
-
-          <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
-          <button
-            type="button"
-            :disabled="!isTableSelected"
-            class="w-full px-3 py-2 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
-            @click="requestToolAction('truncate_table')"
-          >
-            <Eraser class="w-3.5 h-3.5 shrink-0" />
-            <span>Truncate Table</span>
-          </button>
-
-          <button
-            type="button"
-            :disabled="isTableSelected || !connStore.activeDatabase"
-            class="w-full px-3 py-2 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
-            @click="requestToolAction('empty_database')"
-          >
-            <Eraser class="w-3.5 h-3.5 shrink-0" />
-            <span>Empty Database</span>
-          </button>
-
-          <button
-            v-if="isTableSelected"
-            type="button"
-            class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
-            @click="requestToolAction('table')"
-          >
-            <Trash2 class="w-3.5 h-3.5 shrink-0" />
-            <span>Delete Table</span>
-          </button>
-
-          <button
-            v-else
-            type="button"
-            :disabled="!connStore.activeDatabase || !connStore.activeSession.capabilities.supportsDatabases"
-            class="w-full px-3 py-2 text-left hover:bg-rose-500/10 text-rose-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
-            @click="requestToolAction('database')"
-          >
-            <Trash2 class="w-3.5 h-3.5 shrink-0" />
-            <span>Delete Database</span>
-          </button>
         </div>
       </div>
 

@@ -87,6 +87,8 @@ impl LocalStore {
                 query_timeout_secs INTEGER NOT NULL DEFAULT 30,
                 read_only INTEGER NOT NULL DEFAULT 0,
                 confirm_destructive INTEGER NOT NULL DEFAULT 1,
+                requires_vpn INTEGER NOT NULL DEFAULT 0,
+                notes TEXT,
                 ssh_json TEXT NOT NULL DEFAULT '{}',
                 http_tunnel_json TEXT NOT NULL DEFAULT '{}',
                 has_db_password INTEGER NOT NULL DEFAULT 0,
@@ -314,6 +316,16 @@ impl LocalStore {
         )
         .execute(&self.pool)
         .await;
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN requires_vpn INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN notes TEXT",
+        )
+        .execute(&self.pool)
+        .await;
 
         Ok(())
     }
@@ -517,6 +529,8 @@ impl LocalStore {
             query_timeout_secs: row.get::<i64, _>("query_timeout_secs") as u32,
             read_only: row.get::<i64, _>("read_only") != 0,
             confirm_destructive: row.get::<i64, _>("confirm_destructive") != 0,
+            requires_vpn: row.try_get::<i64, _>("requires_vpn").unwrap_or(0) != 0,
+            notes: row.try_get::<Option<String>, _>("notes").ok().flatten(),
             ssh,
             http_tunnel,
             options,
@@ -624,15 +638,24 @@ impl LocalStore {
             .map(|p| p.created_at.clone())
             .unwrap_or_else(|| now.clone());
 
+        let normalized_notes = input
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let requires_vpn = input.requires_vpn.unwrap_or(false);
+
         sqlx::query(
             r#"
             INSERT INTO connection_profiles (
                 id, name, group_id, color, is_favorite, engine, host, port, username,
                 default_database, file_path, create_if_missing, ssl_mode, ssl_ca_cert_path,
                 charset, connect_timeout_secs, query_timeout_secs, read_only, confirm_destructive,
+                requires_vpn, notes,
                 ssh_json, http_tunnel_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret, has_http_tunnel_secret,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 group_id = excluded.group_id,
@@ -652,6 +675,8 @@ impl LocalStore {
                 query_timeout_secs = excluded.query_timeout_secs,
                 read_only = excluded.read_only,
                 confirm_destructive = excluded.confirm_destructive,
+                requires_vpn = excluded.requires_vpn,
+                notes = excluded.notes,
                 ssh_json = excluded.ssh_json,
                 http_tunnel_json = excluded.http_tunnel_json,
                 has_db_password = excluded.has_db_password,
@@ -681,6 +706,8 @@ impl LocalStore {
         .bind(input.query_timeout_secs.unwrap_or(30) as i64)
         .bind(if input.read_only { 1_i64 } else { 0_i64 })
         .bind(if input.confirm_destructive { 1_i64 } else { 0_i64 })
+        .bind(if requires_vpn { 1_i64 } else { 0_i64 })
+        .bind(&normalized_notes)
         .bind(&ssh_json)
         .bind(&http_tunnel_json)
         .bind(if has_db_password { 1_i64 } else { 0_i64 })
@@ -742,9 +769,10 @@ impl LocalStore {
                 id, name, group_id, color, is_favorite, engine, host, port, username,
                 default_database, file_path, create_if_missing, ssl_mode, ssl_ca_cert_path,
                 charset, connect_timeout_secs, query_timeout_secs, read_only, confirm_destructive,
+                requires_vpn, notes,
                 ssh_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
             "#,
         )
         .bind(&new_id)
@@ -765,6 +793,8 @@ impl LocalStore {
         .bind(orig.query_timeout_secs as i64)
         .bind(if orig.read_only { 1_i64 } else { 0_i64 })
         .bind(if orig.confirm_destructive { 1_i64 } else { 0_i64 })
+        .bind(if orig.requires_vpn { 1_i64 } else { 0_i64 })
+        .bind(&orig.notes)
         .bind(&ssh_json)
         .bind(&now)
         .bind(&now)
@@ -1308,6 +1338,8 @@ mod tests {
             query_timeout_secs: Some(30),
             read_only: false,
             confirm_destructive: true,
+            requires_vpn: Some(true),
+            notes: Some("Dev database".into()),
             ssh: SshConfig::default(),
             ssh_password: None,
             ssh_passphrase: None,

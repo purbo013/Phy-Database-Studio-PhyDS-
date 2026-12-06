@@ -168,6 +168,10 @@ pub struct ConnectionProfile {
     pub query_timeout_secs: u32,
     pub read_only: bool,
     pub confirm_destructive: bool,
+    #[serde(default)]
+    pub requires_vpn: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
     pub ssh: SshConfig,
     #[serde(default)]
     pub http_tunnel: HttpTunnelConfig,
@@ -207,6 +211,10 @@ pub struct ConnectionInput {
     pub query_timeout_secs: Option<u32>,
     pub read_only: bool,
     pub confirm_destructive: bool,
+    #[serde(default)]
+    pub requires_vpn: Option<bool>,
+    #[serde(default)]
+    pub notes: Option<String>,
     pub ssh: SshConfig,
     pub ssh_password: Option<String>,
     pub ssh_passphrase: Option<String>,
