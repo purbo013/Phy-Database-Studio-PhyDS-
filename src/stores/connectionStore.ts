@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { backendApi, normalizeAppError } from '@/services/api';
 import { useToastStore } from '@/stores/toastStore';
+import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type {
   ActiveSessionInfo,
   ConnectionGroup,
@@ -172,21 +173,56 @@ export const useConnectionStore = defineStore('connections', () => {
       return session;
     } catch (e) {
       const err = normalizeAppError(e);
+      const prof = profiles.value.find((p) => p.id === profileId);
+      const vpnHint = prof?.requiresVpn
+        ? 'This connection requires VPN. Please verify your VPN is connected and retry.'
+        : undefined;
+      const combinedSuggestion = [err.suggestion, vpnHint].filter(Boolean).join(' ');
       failedConnections.value = {
         ...failedConnections.value,
-        [profileId]: { message: err.message, at: new Date().toISOString() },
+        [profileId]: {
+          message: prof?.requiresVpn ? `[VPN Required] ${err.message}` : err.message,
+          at: new Date().toISOString(),
+        },
       };
       persistFailed();
       toasts.push({
         kind: 'error',
         title: err.message,
         detail: err.detail,
-        suggestion: err.suggestion,
+        suggestion: combinedSuggestion || undefined,
       });
       return null;
     } finally {
       connectingProfileId.value = null;
     }
+  }
+
+  async function reconnect(sessionId: string): Promise<ActiveSessionInfo | null> {
+    const existing = sessions.value.find((s) => s.sessionId === sessionId);
+    if (!existing) return null;
+    const prevDb = activeSessionId.value === sessionId ? activeDatabase.value : existing.server.activeDatabase ?? null;
+    const prevSchema = activeSessionId.value === sessionId ? activeSchema.value : null;
+    const profileId = existing.profileId;
+    try {
+      await backendApi.disconnectSession(sessionId);
+    } catch {
+      // Session may already be dropped server-side; continue reconnecting cleanly
+    }
+    delete explorerCache.value[sessionId];
+    sessions.value = sessions.value.filter((s) => s.sessionId !== sessionId);
+    const next = await connect(profileId);
+    if (next) {
+      if (prevDb) activeDatabase.value = prevDb;
+      if (prevSchema) activeSchema.value = prevSchema;
+      const ws = useWorkspaceStore();
+      for (const tab of ws.tabs) {
+        if (tab.sessionId === sessionId) {
+          tab.sessionId = next.sessionId;
+        }
+      }
+    }
+    return next;
   }
 
   async function disconnect(sessionId: string) {
@@ -305,6 +341,7 @@ export const useConnectionStore = defineStore('connections', () => {
     duplicateProfile,
     deleteProfile,
     connect,
+    reconnect,
     disconnect,
     loadDatabases,
     loadSchemas,

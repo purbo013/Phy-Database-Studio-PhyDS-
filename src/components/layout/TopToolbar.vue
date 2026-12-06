@@ -13,6 +13,7 @@ import {
   GitCompare,
   Layers,
   Loader2,
+  Lock,
   Moon,
   Network,
   Play,
@@ -28,6 +29,7 @@ import {
 } from 'lucide-vue-next';
 import { backendApi, normalizeAppError } from '@/services/api';
 import { useActivityStore } from '@/stores/activityStore';
+import { useAppLockStore } from '@/stores/appLockStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -41,6 +43,7 @@ const emit = defineEmits<{
 }>();
 
 const activityStore = useActivityStore();
+const appLockStore = useAppLockStore();
 const connStore = useConnectionStore();
 const workspaceStore = useWorkspaceStore();
 const settingsStore = useSettingsStore();
@@ -607,6 +610,16 @@ async function handleRollbackTx() {
       >
         <Search class="w-3.5 h-3.5" />
         <kbd class="text-[10px] font-mono text-slate-400">Ctrl+K</kbd>
+      </button>
+
+      <button
+        v-if="appLockStore.isEnabled"
+        type="button"
+        title="Lock PhyDS Now"
+        class="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-amber-500"
+        @click="appLockStore.lockNow()"
+      >
+        <Lock class="w-4 h-4" />
       </button>
 
       <button

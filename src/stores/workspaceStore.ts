@@ -1,14 +1,22 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { useConnectionStore } from '@/stores/connectionStore';
 import type { TableRef, WorkspaceTab } from '@/types/database';
 
+function isSharedTab(tab: WorkspaceTab): boolean {
+  return tab.kind === 'compare' || tab.kind === 'transfer';
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
+  const connStore = useConnectionStore();
+
   const tabs = ref<WorkspaceTab[]>([
     {
       id: 'sql-welcome',
       kind: 'sql',
       title: 'Query 1',
       pinned: false,
+      profileId: null,
       sqlContent:
         '-- Welcome to PhyDS\n-- Connect to MySQL, MariaDB, PostgreSQL, or SQLite on the left sidebar,\n-- then press Ctrl+Enter to execute queries.\n\nSELECT 1 AS status;\n',
       dirty: false,
@@ -18,30 +26,108 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   ]);
 
   const activeTabId = ref<string>('sql-welcome');
+  const activeTabByScope = ref<Record<string, string>>({ __global__: 'sql-welcome' });
   const closedTabsStack = ref<WorkspaceTab[]>([]);
   const bottomDrawerTab = ref<'results' | 'messages' | 'history' | 'snippets' | 'logs'>('results');
-  const sqlCounter = ref(2);
+
+  const activeProfileId = computed<string | null>(() => connStore.activeSession?.profileId ?? null);
+  const activeScopeKey = computed<string>(() => activeProfileId.value ?? '__global__');
+
+  function resolveProfileId(sessionId?: string | null): string | null {
+    if (sessionId) {
+      const found = connStore.sessions.find((s) => s.sessionId === sessionId);
+      if (found) return found.profileId;
+    }
+    return connStore.activeSession?.profileId ?? null;
+  }
+
+  function nextQueryTitle(profileId: string | null): string {
+    const existing = tabs.value.filter(
+      (t) => t.kind === 'sql' && (t.profileId ?? null) === profileId,
+    );
+    let maxNum = 0;
+    for (const t of existing) {
+      const m = /^Query\s+(\d+)$/i.exec(t.title.trim());
+      if (m) {
+        maxNum = Math.max(maxNum, parseInt(m[1], 10));
+      }
+    }
+    return `Query ${maxNum + 1}`;
+  }
+
+  const visibleTabs = computed<WorkspaceTab[]>(() => {
+    const pid = activeProfileId.value;
+    return tabs.value.filter((t) => isSharedTab(t) || (t.profileId ?? null) === pid);
+  });
 
   const activeTab = computed<WorkspaceTab | null>(
-    () => tabs.value.find((t) => t.id === activeTabId.value) ?? tabs.value[0] ?? null,
+    () =>
+      visibleTabs.value.find((t) => t.id === activeTabId.value) ??
+      visibleTabs.value[0] ??
+      null,
+  );
+
+  watch(activeTabId, (newId) => {
+    if (newId && visibleTabs.value.some((t) => t.id === newId)) {
+      activeTabByScope.value[activeScopeKey.value] = newId;
+    }
+  });
+
+  watch(
+    () => [connStore.activeSession?.profileId ?? null, connStore.activeSession?.sessionId ?? null] as const,
+    ([pid, sid]) => {
+      const scopeKey = pid ?? '__global__';
+      if (pid && sid) {
+        // Keep existing tabs for this connection bound to the latest active sessionId
+        for (const t of tabs.value) {
+          if (t.profileId === pid) {
+            t.sessionId = sid;
+          }
+        }
+        const ownTabs = tabs.value.filter((t) => t.profileId === pid);
+        if (ownTabs.length === 0) {
+          newSqlTab({
+            title: 'Query 1',
+            sql: '',
+            sessionId: sid,
+            profileId: pid,
+            database: connStore.activeDatabase,
+            schema: connStore.activeSchema,
+          });
+          return;
+        }
+      }
+      const remembered = activeTabByScope.value[scopeKey];
+      const target =
+        visibleTabs.value.find((t) => t.id === remembered) ??
+        visibleTabs.value.find((t) => (t.profileId ?? null) === pid) ??
+        visibleTabs.value[0];
+      if (target) {
+        activeTabId.value = target.id;
+      }
+    },
   );
 
   function newSqlTab(opts?: {
     title?: string;
     sql?: string;
+    profileId?: string | null;
     sessionId?: string | null;
     database?: string | null;
     schema?: string | null;
     filePath?: string | null;
   }) {
     const id = `sql-${crypto.randomUUID()}`;
-    const title = opts?.title ?? `Query ${sqlCounter.value++}`;
+    const sid = opts?.sessionId !== undefined ? opts.sessionId : connStore.activeSessionId;
+    const pid = opts?.profileId !== undefined ? opts.profileId : resolveProfileId(sid);
+    const title = opts?.title ?? nextQueryTitle(pid);
     tabs.value.push({
       id,
       kind: 'sql',
       title,
       pinned: false,
-      sessionId: opts?.sessionId ?? null,
+      profileId: pid,
+      sessionId: sid ?? null,
       database: opts?.database ?? null,
       schema: opts?.schema ?? null,
       sqlContent: opts?.sql ?? '',
@@ -51,6 +137,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       lastError: null,
     });
     activeTabId.value = id;
+    activeTabByScope.value[pid ?? '__global__'] = id;
     return id;
   }
 
@@ -73,6 +160,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'table-data',
       title: tableRef.table,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: tableRef.database ?? null,
       schema: tableRef.schema ?? null,
@@ -101,6 +189,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'table-structure',
       title: `${tableRef.table} [Structure]`,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: tableRef.database ?? null,
       schema: tableRef.schema ?? null,
@@ -138,6 +227,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'table-designer',
       title,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: opts?.tableRef?.database ?? opts?.database ?? null,
       schema: opts?.tableRef?.schema ?? opts?.schema ?? null,
@@ -165,6 +255,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'erd',
       title: `ERD: ${schema || database || 'Schema'}`,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: database ?? null,
       schema: schema ?? null,
@@ -188,6 +279,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'monitoring',
       title: `Monitor: ${profileName}`,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: database ?? null,
     });
@@ -207,6 +299,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'users',
       title: `Users: ${profileName}`,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: database ?? null,
     });
@@ -221,6 +314,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'import',
       title: opts?.tableRef ? `Import → ${opts.tableRef.table}` : 'Import Wizard',
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: opts?.tableRef?.database ?? opts?.database ?? null,
       schema: opts?.tableRef?.schema ?? opts?.schema ?? null,
@@ -237,6 +331,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'export',
       title: opts?.tableRef ? `Export: ${opts.tableRef.table}` : `Export: ${opts?.database ?? 'Database'}`,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: opts?.tableRef?.database ?? opts?.database ?? null,
       schema: opts?.tableRef?.schema ?? opts?.schema ?? null,
@@ -259,6 +354,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'backup',
       title: `Backup: ${profileName}`,
       pinned: false,
+      profileId: resolveProfileId(sessionId),
       sessionId,
       database: database ?? null,
     });
@@ -372,22 +468,47 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tab = tabs.value[idx];
     if (tab.pinned) return;
 
+    const visIdx = visibleTabs.value.findIndex((t) => t.id === id);
     closedTabsStack.value.push(tab);
     tabs.value.splice(idx, 1);
 
-    if (tabs.value.length === 0) {
-      newSqlTab({ title: 'Query 1', sql: '' });
+    const remaining = visibleTabs.value;
+    if (remaining.length === 0) {
+      newSqlTab({
+        title: 'Query 1',
+        sql: '',
+        profileId: activeProfileId.value,
+        sessionId: connStore.activeSessionId,
+        database: connStore.activeDatabase,
+        schema: connStore.activeSchema,
+      });
       return;
     }
     if (activeTabId.value === id) {
-      const next = tabs.value[Math.min(idx, tabs.value.length - 1)];
+      const next = remaining[Math.min(Math.max(visIdx, 0), remaining.length - 1)];
       activeTabId.value = next.id;
     }
   }
 
   function restoreLastClosedTab() {
-    const restored = closedTabsStack.value.pop();
+    const pid = activeProfileId.value;
+    let stackIdx = -1;
+    for (let i = closedTabsStack.value.length - 1; i >= 0; i--) {
+      const t = closedTabsStack.value[i];
+      if (isSharedTab(t) || (t.profileId ?? null) === pid) {
+        stackIdx = i;
+        break;
+      }
+    }
+    const restored =
+      stackIdx >= 0
+        ? closedTabsStack.value.splice(stackIdx, 1)[0]
+        : closedTabsStack.value.pop();
     if (restored) {
+      if (!isSharedTab(restored)) {
+        restored.profileId = pid;
+        restored.sessionId = connStore.activeSessionId;
+      }
       tabs.value.push(restored);
       activeTabId.value = restored.id;
     }
@@ -405,44 +526,57 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function closeOtherTabs(keepId: string) {
-    const toClose = tabs.value.filter((t) => t.id !== keepId && !t.pinned);
+    const visIds = new Set(visibleTabs.value.map((t) => t.id));
+    const toClose = tabs.value.filter((t) => visIds.has(t.id) && t.id !== keepId && !t.pinned);
     for (const t of toClose) closedTabsStack.value.push(t);
-    tabs.value = tabs.value.filter((t) => t.id === keepId || t.pinned);
-    if (!tabs.value.some((t) => t.id === activeTabId.value)) {
-      activeTabId.value = tabs.value[0]?.id ?? '';
+    const closeIds = new Set(toClose.map((t) => t.id));
+    tabs.value = tabs.value.filter((t) => !closeIds.has(t.id));
+    if (!visibleTabs.value.some((t) => t.id === activeTabId.value)) {
+      activeTabId.value = visibleTabs.value[0]?.id ?? '';
     }
   }
 
   function closeTabsToRight(fromId: string) {
-    const idx = tabs.value.findIndex((t) => t.id === fromId);
-    if (idx === -1) return;
-    const kept: WorkspaceTab[] = [];
-    tabs.value.forEach((t, i) => {
-      if (i > idx && !t.pinned) {
+    const vis = visibleTabs.value;
+    const visIdx = vis.findIndex((t) => t.id === fromId);
+    if (visIdx === -1) return;
+    const closeIds = new Set<string>();
+    vis.forEach((t, i) => {
+      if (i > visIdx && !t.pinned) {
         closedTabsStack.value.push(t);
-      } else {
-        kept.push(t);
+        closeIds.add(t.id);
       }
     });
-    tabs.value = kept;
-    if (!tabs.value.some((t) => t.id === activeTabId.value)) {
-      activeTabId.value = tabs.value[Math.min(idx, tabs.value.length - 1)]?.id ?? '';
+    tabs.value = tabs.value.filter((t) => !closeIds.has(t.id));
+    if (!visibleTabs.value.some((t) => t.id === activeTabId.value)) {
+      const rem = visibleTabs.value;
+      activeTabId.value = rem[Math.min(visIdx, rem.length - 1)]?.id ?? '';
     }
   }
 
   function closeAllUnpinnedTabs() {
-    const toClose = tabs.value.filter((t) => !t.pinned);
+    const visIds = new Set(visibleTabs.value.map((t) => t.id));
+    const toClose = tabs.value.filter((t) => visIds.has(t.id) && !t.pinned);
     for (const t of toClose) closedTabsStack.value.push(t);
-    tabs.value = tabs.value.filter((t) => t.pinned);
-    if (tabs.value.length === 0) {
-      newSqlTab({ title: 'Query 1', sql: '' });
-    } else if (!tabs.value.some((t) => t.id === activeTabId.value)) {
-      activeTabId.value = tabs.value[0].id;
+    const closeIds = new Set(toClose.map((t) => t.id));
+    tabs.value = tabs.value.filter((t) => !closeIds.has(t.id));
+    if (visibleTabs.value.length === 0) {
+      newSqlTab({
+        title: 'Query 1',
+        sql: '',
+        profileId: activeProfileId.value,
+        sessionId: connStore.activeSessionId,
+        database: connStore.activeDatabase,
+        schema: connStore.activeSchema,
+      });
+    } else if (!visibleTabs.value.some((t) => t.id === activeTabId.value)) {
+      activeTabId.value = visibleTabs.value[0].id;
     }
   }
 
   return {
     tabs,
+    visibleTabs,
     activeTabId,
     activeTab,
     closedTabsStack,

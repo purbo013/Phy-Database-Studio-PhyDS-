@@ -515,7 +515,19 @@ pub fn generate_create_user_sql(
         return Err(AppError::validation("Username / Role name cannot be empty."));
     }
     match engine {
-        DatabaseEngine::Mssql => return Err(AppError::unsupported("Visual DDL generation and user/privilege SQL", "SQL Server (planned)")),
+        DatabaseEngine::Mssql => {
+            if spec.is_role_only {
+                Ok(format!("CREATE ROLE {};", quote_ident(uname, engine)))
+            } else if let Some(p) = spec.password.as_deref().filter(|s| !s.is_empty()) {
+                Ok(format!(
+                    "CREATE LOGIN {u} WITH PASSWORD = {p};\nCREATE USER {u} FOR LOGIN {u};",
+                    u = quote_ident(uname, engine),
+                    p = escape_sql_literal(p)
+                ))
+            } else {
+                Ok(format!("CREATE USER {} WITHOUT LOGIN;", quote_ident(uname, engine)))
+            }
+        }
         DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
             if spec.is_role_only {
                 Ok(format!("CREATE ROLE {};", escape_sql_literal(uname)))
@@ -570,7 +582,10 @@ pub fn generate_drop_user_sql(
         return Err(AppError::validation("Username is required."));
     }
     match engine {
-        DatabaseEngine::Mssql => return Err(AppError::unsupported("Visual DDL generation and user/privilege SQL", "SQL Server (planned)")),
+        DatabaseEngine::Mssql => Ok(format!(
+            "DROP USER IF EXISTS {};",
+            quote_ident(uname, engine)
+        )),
         DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
             let h = host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("%");
             Ok(format!(
@@ -599,7 +614,27 @@ pub fn generate_privilege_sql(
     let priv_list = spec.privileges.join(", ");
 
     match engine {
-        DatabaseEngine::Mssql => return Err(AppError::unsupported("Visual DDL generation and user/privilege SQL", "SQL Server (planned)")),
+        DatabaseEngine::Mssql => {
+            let verb = if spec.is_revoke { "REVOKE" } else { "GRANT" };
+            let prep = if spec.is_revoke { "FROM" } else { "TO" };
+            let target = match spec
+                .table
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+            {
+                Some(t) => format!(" ON {}", quote_ident(t, engine)),
+                None => String::new(),
+            };
+            Ok(format!(
+                "{} {}{} {} {};",
+                verb,
+                priv_list,
+                target,
+                prep,
+                quote_ident(spec.grantee.trim(), engine)
+            ))
+        }
         DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
             let host = spec
                 .host

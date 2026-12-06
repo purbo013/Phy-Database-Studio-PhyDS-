@@ -10,7 +10,9 @@ import {
   Loader2,
   Play,
   PlayCircle,
+  RefreshCw,
   Save,
+  ShieldAlert,
   Sparkles,
   Square,
 } from 'lucide-vue-next';
@@ -377,6 +379,31 @@ async function handleSaveSqlFile() {
   props.tab.dirty = false;
   toasts.push({ kind: 'success', title: 'SQL script saved', detail: savedName });
 }
+
+const activeProfileMeta = computed(() => {
+  const sess = effectiveSession.value;
+  if (!sess) return null;
+  const prof = connStore.profiles.find((p) => p.id === sess.profileId);
+  if (!prof) return null;
+  const grp = connStore.groups.find((g) => g.id === prof.groupId);
+  const isProd =
+    Boolean(grp?.name.toLowerCase().includes('prod')) ||
+    prof.color.toLowerCase() === '#ef4444' ||
+    prof.color.toLowerCase() === '#f43f5e';
+  return { prof, grp, isProd };
+});
+
+const reconnecting = ref(false);
+async function handleReconnect() {
+  const sess = effectiveSession.value;
+  if (!sess || reconnecting.value) return;
+  reconnecting.value = true;
+  try {
+    await connStore.reconnect(sess.sessionId);
+  } finally {
+    reconnecting.value = false;
+  }
+}
 </script>
 
 <template>
@@ -449,6 +476,17 @@ async function handleSaveSqlFile() {
 
       <div class="flex items-center gap-1.5">
         <button
+          v-if="effectiveSession"
+          type="button"
+          :disabled="reconnecting"
+          title="Reconnect active database session (useful after idle timeout or VPN reconnect)"
+          class="px-2 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+          @click="handleReconnect"
+        >
+          <RefreshCw class="w-3.5 h-3.5" :class="reconnecting ? 'animate-spin' : ''" />
+          Reconnect
+        </button>
+        <button
           type="button"
           class="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 inline-flex items-center gap-1"
           @click="handleOpenSqlFile"
@@ -468,6 +506,43 @@ async function handleSaveSqlFile() {
     </div>
 
     <IndeterminateBar :active="isRunning" />
+
+    <!-- Production / Read-Only / VPN Safety Banner -->
+    <div
+      v-if="activeProfileMeta && (activeProfileMeta.isProd || activeProfileMeta.prof.readOnly)"
+      class="px-3 py-1 border-b text-[11px] flex items-center justify-between gap-2 select-none"
+      :class="
+        activeProfileMeta.isProd
+          ? 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+          : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+      "
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <ShieldAlert class="w-3.5 h-3.5 shrink-0" />
+        <span class="font-bold uppercase tracking-wide shrink-0">
+          {{ activeProfileMeta.isProd ? 'Production' : 'Read-Only' }}
+        </span>
+        <span class="truncate opacity-90">
+          {{ activeProfileMeta.prof.name }}
+          <template v-if="connStore.activeDatabase"> · {{ connStore.activeDatabase }}</template>
+          <template v-if="activeProfileMeta.prof.notes"> — {{ activeProfileMeta.prof.notes }}</template>
+        </span>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <span
+          v-if="activeProfileMeta.prof.requiresVpn"
+          class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300 font-semibold text-[10px]"
+        >
+          VPN
+        </span>
+        <span
+          v-if="activeProfileMeta.prof.readOnly"
+          class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300 font-semibold text-[10px]"
+        >
+          READ-ONLY
+        </span>
+      </div>
+    </div>
 
     <!-- Monaco Surface -->
     <div ref="editorContainer" class="flex-1 min-h-0 w-full" />

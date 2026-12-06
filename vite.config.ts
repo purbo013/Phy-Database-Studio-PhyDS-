@@ -33,6 +33,20 @@ export default defineConfig({
       ignored: ['**/src-tauri/**'],
     },
   },
+  build: {
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/monaco-editor')) return 'monaco';
+          if (id.includes('node_modules/lucide-vue-next')) return 'icons';
+          if (id.includes('node_modules/sql-formatter')) return 'sql-formatter';
+          if (id.includes('node_modules/vue') || id.includes('node_modules/pinia')) return 'vue-vendor';
+          return undefined;
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

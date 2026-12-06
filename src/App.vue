@@ -31,6 +31,7 @@ import ErdDiagramView from '@/components/erd/ErdDiagramView.vue';
 import BackupRestoreView from '@/components/import-export/BackupRestoreView.vue';
 import ExportWizardView from '@/components/import-export/ExportWizardView.vue';
 import ImportWizardView from '@/components/import-export/ImportWizardView.vue';
+import AppLockOverlay from '@/components/layout/AppLockOverlay.vue';
 import SettingsModal from '@/components/layout/SettingsModal.vue';
 import WorkspaceManagerModal from '@/components/layout/WorkspaceManagerModal.vue';
 import CommandPaletteModal from '@/components/layout/CommandPaletteModal.vue';
@@ -42,12 +43,14 @@ import MonacoSqlEditor from '@/components/sql-editor/MonacoSqlEditor.vue';
 import SqlBottomDrawer from '@/components/sql-editor/SqlBottomDrawer.vue';
 import TableDesignerView from '@/components/structure/TableDesignerView.vue';
 import { useActivityStore } from '@/stores/activityStore';
+import { useAppLockStore } from '@/stores/appLockStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type { ConnectionProfile } from '@/types/database';
 
 const activityStore = useActivityStore();
+const appLockStore = useAppLockStore();
 const connStore = useConnectionStore();
 const workspaceStore = useWorkspaceStore();
 const settingsStore = useSettingsStore();
@@ -144,11 +147,19 @@ function onGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
+let idleTimer: number | null = null;
+function onUserActivity() {
+  appLockStore.touchActivity();
+}
+
 onMounted(async () => {
   window.addEventListener('mousemove', onPointerMove);
   window.addEventListener('mouseup', onPointerUp);
   window.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('click', closeTabContextMenu);
+  window.addEventListener('pointerdown', onUserActivity);
+  window.addEventListener('keydown', onUserActivity);
+  idleTimer = window.setInterval(() => appLockStore.checkIdle(), 15_000);
   await settingsStore.load();
   await connStore.loadAll();
 });
@@ -158,6 +169,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('mouseup', onPointerUp);
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('click', closeTabContextMenu);
+  window.removeEventListener('pointerdown', onUserActivity);
+  window.removeEventListener('keydown', onUserActivity);
+  if (idleTimer !== null) window.clearInterval(idleTimer);
 });
 </script>
 
@@ -199,8 +213,15 @@ onBeforeUnmount(() => {
           class="h-9 px-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-surface-900 flex items-center justify-between gap-2 select-none"
         >
           <div class="flex items-center gap-1 overflow-x-auto no-scrollbar py-1">
+            <span
+              v-if="connStore.activeSession"
+              class="px-2 py-0.5 mr-1 rounded bg-slate-200/80 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 max-w-[140px] truncate"
+              :title="`Tabs for ${connStore.activeSession.profileName}`"
+            >
+              {{ connStore.activeSession.profileName }}
+            </span>
             <div
-              v-for="tab in workspaceStore.tabs"
+              v-for="tab in workspaceStore.visibleTabs"
               :key="tab.id"
               class="group flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer border transition shrink-0"
               :class="
@@ -472,6 +493,7 @@ onBeforeUnmount(() => {
       @open-workspaces="workspaceModalOpen = true"
     />
 
+    <AppLockOverlay />
     <ToastHost />
   </div>
 </template>

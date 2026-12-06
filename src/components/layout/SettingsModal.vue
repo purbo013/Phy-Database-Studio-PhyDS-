@@ -2,7 +2,13 @@
 import { reactive, ref, watch } from 'vue';
 import { Download, Loader2, Lock, ShieldCheck, Upload, X } from 'lucide-vue-next';
 import { backendApi, normalizeAppError } from '@/services/api';
+import {
+  parseHeidiConfigTxt,
+  parseSqlyogSycs,
+  type ImportedConnectionEntry,
+} from '@/services/connectionImporters';
 import { openTextFileDialog, saveTextContentDialog } from '@/services/platform';
+import { useAppLockStore } from '@/stores/appLockStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -11,9 +17,29 @@ import type { AppSettings, ConnectionInput } from '@/types/database';
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 
+const appLock = useAppLockStore();
 const connStore = useConnectionStore();
 const settingsStore = useSettingsStore();
 const toasts = useToastStore();
+
+const pinDraft = ref('');
+const pinIdleDraft = ref<number>(appLock.idleMinutes);
+
+async function saveAppLockPin() {
+  try {
+    await appLock.enablePin(pinDraft.value, pinIdleDraft.value);
+    pinDraft.value = '';
+    toasts.push({ kind: 'success', title: 'App Lock PIN saved' });
+  } catch (e) {
+    toasts.push({ kind: 'warning', title: normalizeAppError(e).message });
+  }
+}
+
+function removeAppLockPin() {
+  appLock.disablePin();
+  pinDraft.value = '';
+  toasts.push({ kind: 'info', title: 'App Lock PIN disabled' });
+}
 
 const draft = reactive<AppSettings>({ ...settingsStore.settings });
 const transferringProfiles = ref(false);
@@ -74,6 +100,8 @@ async function exportConnectionsJson() {
       queryTimeoutSecs: p.queryTimeoutSecs,
       readOnly: p.readOnly,
       confirmDestructive: p.confirmDestructive,
+      requiresVpn: p.requiresVpn,
+      notes: p.notes ?? null,
       ssh: { ...p.ssh },
       options: { ...p.options },
     })),
@@ -93,10 +121,72 @@ async function exportConnectionsJson() {
   }
 }
 
+async function importExternalEntries(entries: ImportedConnectionEntry[], sourceLabel: string) {
+  transferringProfiles.value = true;
+  try {
+    const groupIdByName = new Map<string, string>(
+      connStore.groups.map((g) => [g.name.toLowerCase(), g.id]),
+    );
+    const existingKeys = new Set(
+      connStore.profiles.map(
+        (p) => `${p.name.toLowerCase()}|${p.engine}|${p.host}|${p.port}|${p.filePath ?? ''}`,
+      ),
+    );
+
+    let imported = 0;
+    let skipped = 0;
+    for (const entry of entries) {
+      const item = entry.input;
+      const dedupKey = `${item.name.toLowerCase()}|${item.engine}|${item.host}|${item.port}|${item.filePath ?? ''}`;
+      if (existingKeys.has(dedupKey)) {
+        skipped++;
+        continue;
+      }
+      const groupKey = entry.groupName.trim().toLowerCase();
+      let groupId = groupIdByName.get(groupKey) ?? null;
+      if (!groupId && entry.groupName.trim()) {
+        const created = await backendApi.saveConnectionGroup(entry.groupName.trim(), item.color);
+        groupId = created.id;
+        groupIdByName.set(groupKey, created.id);
+      }
+      await backendApi.saveConnectionProfile({ ...item, groupId });
+      existingKeys.add(dedupKey);
+      imported++;
+    }
+
+    await connStore.loadAll();
+    toasts.push({
+      kind: 'success',
+      title: `Imported ${imported} ${sourceLabel} connection(s)${skipped > 0 ? ` (${skipped} skipped)` : ''}`,
+      detail: 'Passwords were imported securely into your OS Credential Vault.',
+    });
+  } finally {
+    transferringProfiles.value = false;
+  }
+}
+
 async function importConnectionsJson() {
-  const file = await openTextFileDialog(['json']);
+  const file = await openTextFileDialog(['json', 'sycs', 'txt']);
   if (!file) return;
   try {
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.sycs') || file.content.trimStart().startsWith('<')) {
+      const entries = parseSqlyogSycs(file.content);
+      if (entries.length === 0) {
+        throw new Error('No connections found in SQLyog (.sycs) file.');
+      }
+      await importExternalEntries(entries, 'SQLyog');
+      return;
+    }
+    if (lowerName.endsWith('.txt') || file.content.includes('<|||>')) {
+      const entries = parseHeidiConfigTxt(file.content);
+      if (entries.length === 0) {
+        throw new Error('No connections found in HeidiSQL config (.txt) file.');
+      }
+      await importExternalEntries(entries, 'HeidiSQL');
+      return;
+    }
+
     const parsed = JSON.parse(file.content);
     if (parsed?.format === 'phyds-connections-encrypted') {
       masterPwdPrompt.value = {
@@ -172,6 +262,8 @@ async function importConnectionsJson() {
         queryTimeoutSecs: Number(item.queryTimeoutSecs ?? 30),
         readOnly: Boolean(item.readOnly),
         confirmDestructive: item.confirmDestructive !== false,
+        requiresVpn: Boolean(item.requiresVpn),
+        notes: typeof item.notes === 'string' ? item.notes : null,
         ssh: item.ssh ?? {
           enabled: false,
           host: '',
@@ -364,7 +456,59 @@ async function submitMasterPassword() {
             >
               <Loader2 v-if="transferringProfiles" class="w-3.5 h-3.5 animate-spin text-blue-500" />
               <Upload v-else class="w-3.5 h-3.5 text-emerald-500" />
-              Import Connections (.json)
+              Import (.json / .sycs / HeidiSQL)
+            </button>
+          </div>
+        </div>
+
+        <div class="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-2">
+          <div class="flex items-center justify-between">
+            <div class="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+              <Lock class="w-3.5 h-3.5 text-amber-500" />
+              Local App Lock (PIN)
+            </div>
+            <span
+              class="text-[10px] font-semibold px-1.5 py-0.5 rounded"
+              :class="appLock.isEnabled ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-200 dark:bg-slate-800 text-slate-400'"
+            >
+              {{ appLock.isEnabled ? 'Enabled' : 'Disabled' }}
+            </span>
+          </div>
+          <p class="text-[11px] text-slate-500">
+            Optionally require a local PIN (stored as salted SHA-256 hash) on startup or after idle timeout.
+          </p>
+          <div class="flex items-center gap-2">
+            <input
+              v-model="pinDraft"
+              type="password"
+              :placeholder="appLock.isEnabled ? 'New PIN (min. 4 chars)' : 'Set PIN (min. 4 chars)'"
+              class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2.5 py-1.5 font-mono"
+            />
+            <select
+              v-model.number="pinIdleDraft"
+              class="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2 py-1.5"
+              @change="appLock.isEnabled && appLock.updateIdleMinutes(pinIdleDraft)"
+            >
+              <option :value="0">Manual only</option>
+              <option :value="5">5 min idle</option>
+              <option :value="15">15 min idle</option>
+              <option :value="30">30 min idle</option>
+            </select>
+            <button
+              type="button"
+              :disabled="pinDraft.trim().length < 4"
+              class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white font-semibold"
+              @click="saveAppLockPin"
+            >
+              {{ appLock.isEnabled ? 'Update PIN' : 'Enable PIN' }}
+            </button>
+            <button
+              v-if="appLock.isEnabled"
+              type="button"
+              class="px-2.5 py-1.5 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 font-medium"
+              @click="removeAppLockPin"
+            >
+              Disable
             </button>
           </div>
         </div>

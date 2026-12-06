@@ -184,6 +184,10 @@ const PHYDS_MAX_DRIFT_SECS = 120;
 const PHYDS_MAX_FAILURES = 5;
 const PHYDS_FAIL_WINDOW_SECS = 600;
 const PHYDS_LOCKOUT_SECS = 900;
+// Optional hardening: restrict client IPs (e.g. ['203.0.113.10']) or target DB hosts (e.g. ['127.0.0.1', 'localhost']).
+// Empty array = allow any.
+const PHYDS_ALLOWED_IPS = [];
+const PHYDS_ALLOWED_DB_HOSTS = [];
 
 function phyds_stealth_404(): void {
     if (!headers_sent()) {
@@ -289,6 +293,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
 }
 
 $ip = phyds_client_ip();
+if (!empty(PHYDS_ALLOWED_IPS) && !in_array($ip, PHYDS_ALLOWED_IPS, true)) {
+    phyds_stealth_404();
+}
 phyds_check_lockout($ip);
 
 $key = @hex2bin(PHYDS_SECRET_HEX);
@@ -341,6 +348,9 @@ $sql = (string)($req['sql'] ?? '');
 $selectMode = !empty($req['selectMode']);
 
 $host = (string)($db['host'] ?? '127.0.0.1');
+if (!empty(PHYDS_ALLOWED_DB_HOSTS) && !in_array(strtolower($host), array_map('strtolower', PHYDS_ALLOWED_DB_HOSTS), true)) {
+    phyds_stealth_404();
+}
 $port = (int)($db['port'] ?? ($engine === 'postgres' ? 5432 : 3306));
 $user = (string)($db['user'] ?? '');
 $pass = (string)($db['password'] ?? '');
@@ -1053,7 +1063,56 @@ impl DriverSession for HttpTunnelSession {
 
     async fn get_table_indexes(&self, table: &TableRef) -> AppResult<Vec<IndexInfo>> {
         if self.is_pg() {
-            return Ok(Vec::new());
+            let sch = table.schema.as_deref().unwrap_or("public");
+            let sql = format!(
+                r#"
+                SELECT
+                    i.relname AS idx_name,
+                    a.attname AS col_name,
+                    ix.indisunique AS is_unique,
+                    ix.indisprimary AS is_primary,
+                    am.amname AS idx_type
+                FROM pg_class t
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_index ix ON t.oid = ix.indrelid
+                JOIN pg_class i ON i.oid = ix.indexrelid
+                JOIN pg_am am ON am.oid = i.relam
+                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+                WHERE n.nspname = {} AND t.relname = {}
+                ORDER BY i.relname, a.attnum
+                "#,
+                escape_sql_literal(sch),
+                escape_sql_literal(&table.table)
+            );
+            let res = self.run_raw(table.database.as_deref(), &sql, true).await?;
+            let mut map: std::collections::BTreeMap<String, IndexInfo> =
+                std::collections::BTreeMap::new();
+            for r in res.rows {
+                let name = Self::val_str(r.first());
+                let col = Self::val_str(r.get(1));
+                let is_unique = matches!(
+                    r.get(2),
+                    Some(serde_json::Value::Bool(true))
+                ) || Self::val_str(r.get(2)).eq_ignore_ascii_case("t")
+                    || Self::val_str(r.get(2)) == "1";
+                let is_primary = matches!(
+                    r.get(3),
+                    Some(serde_json::Value::Bool(true))
+                ) || Self::val_str(r.get(3)).eq_ignore_ascii_case("t")
+                    || Self::val_str(r.get(3)) == "1";
+                let idx_type = Self::val_opt_str(r.get(4));
+                let entry = map.entry(name.clone()).or_insert_with(|| IndexInfo {
+                    name,
+                    columns: Vec::new(),
+                    is_unique,
+                    is_primary,
+                    index_type: idx_type,
+                });
+                if !col.is_empty() && !entry.columns.contains(&col) {
+                    entry.columns.push(col);
+                }
+            }
+            return Ok(map.into_values().collect());
         }
         let db = table
             .database
@@ -1089,8 +1148,118 @@ impl DriverSession for HttpTunnelSession {
         Ok(Vec::new())
     }
 
-    async fn get_table_relations(&self, _table: &TableRef) -> AppResult<Vec<ForeignKeyRelation>> {
-        Ok(Vec::new())
+    async fn get_table_relations(&self, table: &TableRef) -> AppResult<Vec<ForeignKeyRelation>> {
+        let mut map: std::collections::BTreeMap<String, ForeignKeyRelation> =
+            std::collections::BTreeMap::new();
+        if self.is_pg() {
+            let sch = table.schema.as_deref().unwrap_or("public");
+            let sql = format!(
+                r#"
+                SELECT
+                    tc.constraint_name,
+                    kcu.column_name,
+                    ccu.table_schema AS tgt_schema,
+                    ccu.table_name AS tgt_table,
+                    ccu.column_name AS tgt_col,
+                    rc.update_rule,
+                    rc.delete_rule
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu
+                    ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                JOIN information_schema.constraint_column_usage ccu
+                    ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+                LEFT JOIN information_schema.referential_constraints rc
+                    ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
+                WHERE tc.constraint_type = 'FOREIGN KEY'
+                  AND tc.table_schema = {} AND tc.table_name = {}
+                ORDER BY tc.constraint_name, kcu.ordinal_position
+                "#,
+                escape_sql_literal(sch),
+                escape_sql_literal(&table.table)
+            );
+            let res = self.run_raw(table.database.as_deref(), &sql, true).await?;
+            for r in res.rows {
+                let cname = Self::val_str(r.first());
+                let src_col = Self::val_str(r.get(1));
+                let tgt_schema = Self::val_opt_str(r.get(2));
+                let tgt_table = Self::val_str(r.get(3));
+                let tgt_col = Self::val_str(r.get(4));
+                let entry = map
+                    .entry(cname.clone())
+                    .or_insert_with(|| ForeignKeyRelation {
+                        constraint_name: cname,
+                        source_schema: Some(sch.to_string()),
+                        source_table: table.table.clone(),
+                        source_columns: Vec::new(),
+                        target_schema: tgt_schema,
+                        target_table: tgt_table,
+                        target_columns: Vec::new(),
+                        on_update: Self::val_opt_str(r.get(5)),
+                        on_delete: Self::val_opt_str(r.get(6)),
+                    });
+                if !src_col.is_empty() && !entry.source_columns.contains(&src_col) {
+                    entry.source_columns.push(src_col);
+                }
+                if !tgt_col.is_empty() && !entry.target_columns.contains(&tgt_col) {
+                    entry.target_columns.push(tgt_col);
+                }
+            }
+        } else {
+            let db = table
+                .database
+                .as_deref()
+                .or(self.default_database.as_deref())
+                .unwrap_or("");
+            let sql = format!(
+                r#"
+                SELECT
+                    kcu.CONSTRAINT_NAME,
+                    kcu.COLUMN_NAME,
+                    kcu.REFERENCED_TABLE_SCHEMA,
+                    kcu.REFERENCED_TABLE_NAME,
+                    kcu.REFERENCED_COLUMN_NAME,
+                    rc.UPDATE_RULE,
+                    rc.DELETE_RULE
+                FROM information_schema.KEY_COLUMN_USAGE kcu
+                LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+                    ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA
+                    AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+                WHERE kcu.TABLE_SCHEMA = {} AND kcu.TABLE_NAME = {}
+                  AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+                ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
+                "#,
+                escape_sql_literal(db),
+                escape_sql_literal(&table.table)
+            );
+            let res = self.run_raw(Some(db), &sql, true).await?;
+            for r in res.rows {
+                let cname = Self::val_str(r.first());
+                let src_col = Self::val_str(r.get(1));
+                let tgt_schema = Self::val_opt_str(r.get(2));
+                let tgt_table = Self::val_str(r.get(3));
+                let tgt_col = Self::val_str(r.get(4));
+                let entry = map
+                    .entry(cname.clone())
+                    .or_insert_with(|| ForeignKeyRelation {
+                        constraint_name: cname,
+                        source_schema: Some(db.to_string()),
+                        source_table: table.table.clone(),
+                        source_columns: Vec::new(),
+                        target_schema: tgt_schema,
+                        target_table: tgt_table,
+                        target_columns: Vec::new(),
+                        on_update: Self::val_opt_str(r.get(5)),
+                        on_delete: Self::val_opt_str(r.get(6)),
+                    });
+                if !src_col.is_empty() {
+                    entry.source_columns.push(src_col);
+                }
+                if !tgt_col.is_empty() {
+                    entry.target_columns.push(tgt_col);
+                }
+            }
+        }
+        Ok(map.into_values().collect())
     }
 
     async fn preview_table_data(&self, req: &DataPreviewRequest) -> AppResult<DataPage> {

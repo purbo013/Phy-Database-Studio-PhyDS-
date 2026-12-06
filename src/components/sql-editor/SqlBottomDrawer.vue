@@ -78,6 +78,42 @@ const currentResult = computed<StatementResult | null>(() => {
   return list[activeResultIdx.value] ?? list[0] ?? null;
 });
 
+// Lightweight row virtualization for large result sets (> 150 rows)
+const ROW_HEIGHT = 26;
+const OVERSCAN = 15;
+const resultScrollTop = ref(0);
+const resultViewportHeight = ref(360);
+const resultScrollRef = ref<HTMLElement | null>(null);
+
+watch(currentResult, () => {
+  resultScrollTop.value = 0;
+  if (resultScrollRef.value) resultScrollRef.value.scrollTop = 0;
+});
+
+function onResultScroll(e: Event) {
+  const el = e.target as HTMLElement | null;
+  if (!el) return;
+  resultScrollTop.value = el.scrollTop;
+  if (el.clientHeight > 0) resultViewportHeight.value = el.clientHeight;
+}
+
+const virtualWindow = computed(() => {
+  const rows = currentResult.value?.rows ?? [];
+  const total = rows.length;
+  if (total <= 150) {
+    return { start: 0, items: rows, topPad: 0, bottomPad: 0 };
+  }
+  const start = Math.max(0, Math.floor(resultScrollTop.value / ROW_HEIGHT) - OVERSCAN);
+  const visibleCount = Math.ceil(resultViewportHeight.value / ROW_HEIGHT) + OVERSCAN * 2;
+  const end = Math.min(total, start + visibleCount);
+  return {
+    start,
+    items: rows.slice(start, end),
+    topPad: start * ROW_HEIGHT,
+    bottomPad: Math.max(0, (total - end) * ROW_HEIGHT),
+  };
+});
+
 async function loadHistory() {
   loadingHistory.value = true;
   try {
@@ -430,7 +466,12 @@ async function exportSanitizedLogs() {
         </div>
       </div>
 
-      <div v-else class="flex-1 overflow-auto">
+      <div
+        v-else
+        ref="resultScrollRef"
+        class="flex-1 overflow-auto"
+        @scroll="onResultScroll"
+      >
         <table class="w-full border-collapse text-left font-mono text-[11px]">
           <thead class="sticky top-0 z-10 bg-slate-100 dark:bg-surface-850 border-b border-slate-200 dark:border-slate-700">
             <tr>
@@ -446,13 +487,16 @@ async function exportSanitizedLogs() {
             </tr>
           </thead>
           <tbody>
+            <tr v-if="virtualWindow.topPad > 0" aria-hidden="true">
+              <td :colspan="currentResult.columns.length + 1" :style="{ height: `${virtualWindow.topPad}px`, padding: 0 }" />
+            </tr>
             <tr
-              v-for="(row, rIdx) in currentResult.rows"
-              :key="rIdx"
-              class="border-b border-slate-100 dark:border-slate-800/70 hover:bg-blue-500/5"
+              v-for="(row, rIdx) in virtualWindow.items"
+              :key="virtualWindow.start + rIdx"
+              class="border-b border-slate-100 dark:border-slate-800/70 hover:bg-blue-500/5 h-[26px]"
             >
               <td class="px-2.5 py-1 text-slate-400 border-r border-slate-100 dark:border-slate-800/70">
-                {{ rIdx + 1 }}
+                {{ virtualWindow.start + rIdx + 1 }}
               </td>
               <td
                 v-for="(cell, cIdx) in row"
@@ -467,6 +511,9 @@ async function exportSanitizedLogs() {
                 >NULL</span>
                 <span v-else>{{ formatCell(cell) }}</span>
               </td>
+            </tr>
+            <tr v-if="virtualWindow.bottomPad > 0" aria-hidden="true">
+              <td :colspan="currentResult.columns.length + 1" :style="{ height: `${virtualWindow.bottomPad}px`, padding: 0 }" />
             </tr>
           </tbody>
         </table>

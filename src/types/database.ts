@@ -902,6 +902,7 @@ export interface WorkspaceTab {
   kind: WorkspaceTabKind;
   title: string;
   pinned: boolean;
+  profileId?: string | null;
   sessionId?: string | null;
   database?: string | null;
   schema?: string | null;

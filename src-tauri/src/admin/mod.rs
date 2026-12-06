@@ -1,4 +1,4 @@
-﻿use tokio_util::sync::CancellationToken;
+use tokio_util::sync::CancellationToken;
 
 use crate::connection::ManagedSession;
 use crate::error::{AppError, AppResult, ErrorCategory};
@@ -535,7 +535,33 @@ pub async fn list_database_users(session: &ManagedSession) -> AppResult<Vec<DbUs
     let cancel = CancellationToken::new();
 
     match session.profile.engine {
-        DatabaseEngine::Mssql => return Err(AppError::unsupported("Object DDL inspection / server monitoring / user administration", "SQL Server (planned)")),
+        DatabaseEngine::Mssql => {
+            let res = session
+                .driver_session
+                .execute_query(
+                    "SELECT name, type_desc, CASE WHEN name IN ('dbo', 'sa') THEN 1 ELSE 0 END AS is_su \
+                     FROM sys.database_principals \
+                     WHERE type IN ('S', 'U', 'G', 'R') AND name NOT LIKE '##%' \
+                     ORDER BY name ASC",
+                    &opts,
+                    cancel,
+                )
+                .await?;
+            let mut out = Vec::new();
+            if let Some(first) = res.first() {
+                for r in &first.rows {
+                    let type_desc = val_as_string(r.get(1)).unwrap_or_default();
+                    out.push(DbUserInfo {
+                        name: val_as_string(r.first()).unwrap_or_default(),
+                        host: Some(type_desc.clone()),
+                        is_superuser: val_as_bool(r.get(2)),
+                        can_login: !type_desc.eq_ignore_ascii_case("DATABASE_ROLE"),
+                        account_locked: false,
+                    });
+                }
+            }
+            Ok(out)
+        }
         DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
             let res = session
                 .driver_session
@@ -625,7 +651,30 @@ pub async fn list_user_grants(
     let cancel = CancellationToken::new();
 
     match session.profile.engine {
-        DatabaseEngine::Mssql => return Err(AppError::unsupported("Object DDL inspection / server monitoring / user administration", "SQL Server (planned)")),
+        DatabaseEngine::Mssql => {
+            let sql = format!(
+                "SELECT perm.state_desc + ' ' + perm.permission_name + \
+                 COALESCE(' ON ' + OBJECT_NAME(perm.major_id), '') \
+                 FROM sys.database_permissions perm \
+                 JOIN sys.database_principals prin ON perm.grantee_principal_id = prin.principal_id \
+                 WHERE prin.name = {} \
+                 ORDER BY perm.permission_name",
+                escape_sql_literal(username.trim())
+            );
+            let res = session
+                .driver_session
+                .execute_query(&sql, &opts, cancel)
+                .await?;
+            let mut grants = Vec::new();
+            if let Some(stmt) = res.first() {
+                for r in &stmt.rows {
+                    if let Some(g) = val_as_string(r.first()) {
+                        grants.push(g);
+                    }
+                }
+            }
+            Ok(grants)
+        }
         DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
             let h = host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("%");
             let sql = format!(

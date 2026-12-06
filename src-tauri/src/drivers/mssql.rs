@@ -49,11 +49,11 @@ fn caps() -> DriverCapabilities {
         supports_triggers: true,
         supports_sequences: false,
         supports_transactions: true,
-        supports_explain: false,
+        supports_explain: true,
         supports_explain_analyze: false,
         supports_ssh_tunnel: true,
         supports_ssl: true,
-        supports_users_roles: false,
+        supports_users_roles: true,
         identifier_quote: "[".to_string(),
     }
 }
@@ -912,14 +912,17 @@ impl DriverSession for MssqlSession {
         opts: &QueryOptions,
         cancel: CancellationToken,
     ) -> AppResult<Vec<StatementResult>> {
-        if opts.explain || opts.explain_analyze {
-            return Err(AppError::unsupported("EXPLAIN plan", ENGINE_LABEL).with_suggestion(
-                "Use SET SHOWPLAN_ALL ON / SET STATISTICS PROFILE ON in the SQL editor.",
-            ));
-        }
         if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
             self.exec_batch(&format!("USE {}", quote_ident(db, DatabaseEngine::Mssql)))
                 .await?;
+        }
+
+        if opts.explain || opts.explain_analyze {
+            let started = Instant::now();
+            self.exec_batch("SET SHOWPLAN_TEXT ON").await?;
+            let plan_res = self.run_single_statement(0, sql, true, opts.limit, started).await;
+            let _ = self.exec_batch("SET SHOWPLAN_TEXT OFF").await;
+            return Ok(vec![plan_res?]);
         }
 
         let statements = split_sql_statements(sql);

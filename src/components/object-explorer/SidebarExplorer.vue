@@ -54,7 +54,7 @@ const workspaceStore = useWorkspaceStore();
 const toasts = useToastStore();
 
 const filterQuery = ref('');
-const connectionTab = ref<'all' | 'active' | 'failed' | 'ssh'>('all');
+const connectionTab = ref<'all' | 'active' | 'failed' | 'ssh' | 'vpn'>('all');
 const collapsedGroups = reactive<Record<string, boolean>>({});
 const expandedSessions = reactive<Record<string, boolean>>({});
 const expandedDbs = reactive<Record<string, boolean>>({});
@@ -199,6 +199,10 @@ const sshCount = computed(() =>
   connStore.profiles.filter((p) => Boolean(p.ssh?.enabled)).length,
 );
 
+const vpnCount = computed(() =>
+  connStore.profiles.filter((p) => Boolean(p.requiresVpn)).length,
+);
+
 const filteredProfiles = computed(() => {
   let list = connStore.profiles;
   if (connectionTab.value === 'active') {
@@ -207,6 +211,8 @@ const filteredProfiles = computed(() => {
     list = list.filter((p) => Boolean(connStore.failedConnections[p.id]));
   } else if (connectionTab.value === 'ssh') {
     list = list.filter((p) => Boolean(p.ssh?.enabled));
+  } else if (connectionTab.value === 'vpn') {
+    list = list.filter((p) => Boolean(p.requiresVpn));
   }
   if (!searchTerm.value) return list;
   return list.filter(
@@ -594,7 +600,7 @@ async function confirmDeleteNow() {
       </button>
       <button
         type="button"
-        class="px-2 py-1 rounded-md font-semibold transition flex-1 text-center"
+        class="px-1.5 py-1 rounded-md font-semibold transition flex-1 text-center"
         :class="
           connectionTab === 'ssh'
             ? 'bg-cyan-600 text-white'
@@ -603,6 +609,20 @@ async function confirmDeleteNow() {
         @click="connectionTab = 'ssh'"
       >
         SSH ({{ sshCount }})
+      </button>
+      <button
+        type="button"
+        class="px-1.5 py-1 rounded-md font-semibold transition flex-1 text-center"
+        :class="
+          connectionTab === 'vpn'
+            ? 'bg-amber-600 text-white'
+            : vpnCount > 0
+              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25'
+              : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+        "
+        @click="connectionTab = 'vpn'"
+      >
+        VPN ({{ vpnCount }})
       </button>
     </div>
 
@@ -665,7 +685,9 @@ async function confirmDeleteNow() {
               ? 'No active connections'
               : connectionTab === 'failed'
                 ? 'No failed connections'
-                : 'No SSH connections'
+                : connectionTab === 'vpn'
+                  ? 'No VPN-required connections'
+                  : 'No SSH connections'
           }}
         </p>
         <button
@@ -1397,6 +1419,14 @@ async function confirmDeleteNow() {
           >
             <RefreshCw class="w-3.5 h-3.5 text-sky-500 shrink-0" />
             <span>Refresh Metadata</span>
+          </button>
+          <button
+            type="button"
+            class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+            @click="connStore.reconnect(sessionForProfile(ctxMenu.profile.id)!.sessionId)"
+          >
+            <RefreshCw class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            <span>Reconnect Session</span>
           </button>
           <button
             type="button"
