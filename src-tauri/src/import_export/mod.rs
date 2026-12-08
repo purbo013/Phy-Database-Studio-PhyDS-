@@ -871,7 +871,7 @@ async fn audit_missing_fk_references(
 
                     let check_sql = format!(
                         "SELECT COUNT(*) AS missing_cnt, \
-                         SUBSTRING_INDEX(GROUP_CONCAT(DISTINCT c.{cc} ORDER BY c.{cc} SEPARATOR ', '), ', ', 5) AS sample_vals \
+                         SUBSTRING_INDEX(GROUP_CONCAT(DISTINCT CAST(c.{cc} AS CHAR) ORDER BY c.{cc} SEPARATOR ', '), ', ', 5) AS sample_vals \
                          FROM {ct} c \
                          LEFT JOIN {pt} p ON c.{cc} = p.{pc} \
                          WHERE c.{cc} IS NOT NULL AND p.{pc} IS NULL",
@@ -1115,6 +1115,136 @@ fn build_batch_insert_sql(
     }
 }
 
+pub(crate) async fn execute_resilient_sql_statements(
+    session: &ManagedSession,
+    stmts: &[crate::query::ParsedStatement],
+    opts: &QueryOptions,
+    target_database: Option<&str>,
+    target_schema: Option<&str>,
+    disable_fk_checks: bool,
+    tolerant_mode: bool,
+    abort_on_error: bool,
+) -> (usize, usize, Vec<ImportRowError>, Vec<ImportDataNotice>) {
+    let engine = session.profile.engine;
+    let sess_state = prepare_import_session(
+        session,
+        engine,
+        opts,
+        disable_fk_checks,
+        tolerant_mode,
+    )
+    .await;
+
+    let mut executed = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    let mut notices = Vec::new();
+    let mut touched_set: HashSet<String> = HashSet::new();
+
+    for (idx, s) in stmts.iter().enumerate() {
+        if disable_fk_checks
+            && matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb)
+            && is_set_fk_checks_on(&s.sql)
+        {
+            executed += 1;
+            continue;
+        }
+
+        if let Some(tbl) = extract_sql_touched_table(&s.sql) {
+            touched_set.insert(tbl);
+        }
+
+        match session
+            .driver_session
+            .execute_query(&s.sql, opts, CancellationToken::new())
+            .await
+        {
+            Ok(_) => executed += 1,
+            Err(e) => {
+                let mut recovered = false;
+                if tolerant_mode || disable_fk_checks {
+                    if let Some((retry_opt, notice)) =
+                        try_heal_sql_statement(&s.sql, &e.message, engine)
+                    {
+                        match retry_opt {
+                            Some(retry_sql) => {
+                                let is_mysql_fk = matches!(
+                                    engine,
+                                    DatabaseEngine::Mysql | DatabaseEngine::Mariadb
+                                ) && is_fk_error(&e.message.to_lowercase());
+
+                                let effective_retry = if is_mysql_fk && !sess_state.started_tx {
+                                    // Stateless connection (e.g. HTTP Tunnel): keep FK disable in same batch
+                                    format!(
+                                        "SET FOREIGN_KEY_CHECKS = 0;\n{};\nSET FOREIGN_KEY_CHECKS = 1",
+                                        retry_sql.trim().trim_end_matches(';')
+                                    )
+                                } else {
+                                    if is_mysql_fk {
+                                        let _ = session
+                                            .driver_session
+                                            .execute_query(
+                                                "SET FOREIGN_KEY_CHECKS = 0",
+                                                opts,
+                                                CancellationToken::new(),
+                                            )
+                                            .await;
+                                    }
+                                    retry_sql
+                                };
+
+                                if session
+                                    .driver_session
+                                    .execute_query(&effective_retry, opts, CancellationToken::new())
+                                    .await
+                                    .is_ok()
+                                {
+                                    executed += 1;
+                                    notices.push(notice);
+                                    recovered = true;
+                                }
+                            }
+                            None => {
+                                skipped += 1;
+                                notices.push(notice);
+                                recovered = true;
+                            }
+                        }
+                    }
+                }
+
+                if !recovered {
+                    errors.push(ImportRowError {
+                        row_number: idx + 1,
+                        reason: e.message,
+                    });
+                    if abort_on_error {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if disable_fk_checks || tolerant_mode {
+        let touched_list: Vec<String> = touched_set.into_iter().collect();
+        let fk_notices = audit_missing_fk_references(
+            session,
+            engine,
+            opts,
+            target_database,
+            target_schema,
+            &touched_list,
+        )
+        .await;
+        notices.extend(fk_notices);
+    }
+
+    restore_import_session(session, engine, opts, &sess_state).await;
+
+    (executed, skipped, errors, notices)
+}
+
 pub async fn execute_data_import(
     session: &ManagedSession,
     req: &ImportExecuteRequest,
@@ -1158,110 +1288,17 @@ pub async fn execute_data_import(
             explain_analyze: false,
         };
 
-        let sess_state = prepare_import_session(
+        let (executed, skipped, errors, notices) = execute_resilient_sql_statements(
             session,
-            engine,
+            &stmts,
             &opts,
+            req.target_database.as_deref(),
+            req.target_schema.as_deref(),
             req.disable_fk_checks,
             req.tolerant_mode,
+            req.error_policy == "abort",
         )
         .await;
-
-        let mut executed = 0usize;
-        let mut skipped = 0usize;
-        let mut errors = Vec::new();
-        let mut notices = Vec::new();
-        let mut touched_set: HashSet<String> = HashSet::new();
-
-        for (idx, s) in stmts.iter().enumerate() {
-            if req.disable_fk_checks
-                && matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb)
-                && is_set_fk_checks_on(&s.sql)
-            {
-                executed += 1;
-                continue;
-            }
-
-            if let Some(tbl) = extract_sql_touched_table(&s.sql) {
-                touched_set.insert(tbl);
-            }
-
-            match session
-                .driver_session
-                .execute_query(&s.sql, &opts, CancellationToken::new())
-                .await
-            {
-                Ok(_) => executed += 1,
-                Err(e) => {
-                    let mut recovered = false;
-                    if req.tolerant_mode || req.disable_fk_checks {
-                        if let Some((retry_opt, notice)) =
-                            try_heal_sql_statement(&s.sql, &e.message, engine)
-                        {
-                            match retry_opt {
-                                Some(retry_sql) => {
-                                    if matches!(
-                                        engine,
-                                        DatabaseEngine::Mysql | DatabaseEngine::Mariadb
-                                    ) && is_fk_error(&e.message.to_lowercase())
-                                    {
-                                        let _ = session
-                                            .driver_session
-                                            .execute_query(
-                                                "SET FOREIGN_KEY_CHECKS = 0",
-                                                &opts,
-                                                CancellationToken::new(),
-                                            )
-                                            .await;
-                                    }
-                                    if session
-                                        .driver_session
-                                        .execute_query(&retry_sql, &opts, CancellationToken::new())
-                                        .await
-                                        .is_ok()
-                                    {
-                                        executed += 1;
-                                        notices.push(notice);
-                                        recovered = true;
-                                    }
-                                }
-                                None => {
-                                    skipped += 1;
-                                    notices.push(notice);
-                                    recovered = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if !recovered {
-                        errors.push(ImportRowError {
-                            row_number: idx + 1,
-                            reason: e.message,
-                        });
-                        if req.error_policy == "abort" {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if req.disable_fk_checks || req.tolerant_mode {
-            let touched_list: Vec<String> = touched_set.into_iter().collect();
-            let fk_notices = audit_missing_fk_references(
-                session,
-                engine,
-                &opts,
-                req.target_database.as_deref(),
-                req.target_schema.as_deref(),
-                &touched_list,
-            )
-            .await;
-            notices.extend(fk_notices);
-        }
-
-        restore_import_session(session, engine, &opts, &sess_state).await;
 
         return Ok(ImportExecutionReport {
             total_source_rows: stmts.len(),
@@ -1452,6 +1489,7 @@ pub async fn execute_data_import(
         }
     }
 
+    let setup_stmts_count = preview_stmts.len();
     let batch_size = req.batch_size.clamp(1, 2000);
     if let Some(first_chunk) = valid_rows.chunks(batch_size.min(5)).next() {
         let sample_vals: Vec<Vec<serde_json::Value>> =
@@ -1497,7 +1535,7 @@ pub async fn execute_data_import(
     )
     .await;
 
-    for setup_sql in preview_stmts.iter().take(preview_stmts.len().saturating_sub(1)) {
+    for setup_sql in preview_stmts.iter().take(setup_stmts_count) {
         if let Err(e) = session
             .driver_session
             .execute_query(setup_sql, &opts, CancellationToken::new())

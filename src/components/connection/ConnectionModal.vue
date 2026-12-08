@@ -139,6 +139,7 @@ function defaultDraft(): ConnectionInput {
 
 const form = reactive<ConnectionInput>(defaultDraft());
 const showJumpHost = ref(false);
+const pastePrivateKey = ref(false);
 
 watch(
   () => [props.open, props.editingProfile] as const,
@@ -183,9 +184,11 @@ watch(
         options: { ...prof.options },
       });
       showJumpHost.value = Boolean(prof.ssh.jumpHost);
+      pastePrivateKey.value = Boolean(prof.ssh.privateKeyPath?.includes('BEGIN '));
     } else {
       Object.assign(form, defaultDraft());
       showJumpHost.value = false;
+      pastePrivateKey.value = false;
     }
   },
   { immediate: true },
@@ -289,14 +292,15 @@ async function browseSqliteFile() {
 
 async function browsePrivateKey(isJump = false) {
   const selected = await pickLocalPathDialog({
-    title: 'Select OpenSSH Private Key',
-    placeholder: 'C:\\Users\\you\\.ssh\\id_ed25519',
+    title: 'Select SSH Private Key (RSA / Ed25519 / PEM)',
+    placeholder: 'C:\\Users\\you\\.ssh\\id_rsa',
   });
   if (selected) {
     if (isJump) {
       form.ssh.jumpPrivateKeyPath = selected;
     } else {
       form.ssh.privateKeyPath = selected;
+      pastePrivateKey.value = false;
     }
   }
 }
@@ -738,12 +742,23 @@ function copyErrorDetail() {
 
             <div v-else class="space-y-3">
               <div>
-                <label class="block font-medium mb-1">Private Key File</label>
-                <div class="flex gap-2">
+                <div class="flex items-center justify-between mb-1">
+                  <label class="block font-medium">
+                    Private Key (RSA / Ed25519 / ECDSA / PEM)
+                  </label>
+                  <button
+                    type="button"
+                    class="text-[11px] text-blue-500 hover:underline font-medium"
+                    @click="pastePrivateKey = !pastePrivateKey"
+                  >
+                    {{ pastePrivateKey ? 'Use File Path' : 'Paste RSA / PEM Key' }}
+                  </button>
+                </div>
+                <div v-if="!pastePrivateKey" class="flex gap-2">
                   <input
                     v-model="form.ssh.privateKeyPath"
                     type="text"
-                    placeholder="C:\Users\you\.ssh\id_ed25519"
+                    placeholder="C:\Users\you\.ssh\id_rsa or id_ed25519 (.pem / .key)"
                     class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
                   />
                   <button
@@ -755,6 +770,16 @@ function copyErrorDetail() {
                     Browse
                   </button>
                 </div>
+                <textarea
+                  v-else
+                  v-model="form.ssh.privateKeyPath"
+                  rows="5"
+                  placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 p-2.5 font-mono text-[11px]"
+                />
+                <p class="text-[10px] text-slate-400 mt-1">
+                  Supports OpenSSH (<code>id_rsa</code>, <code>id_ed25519</code>), RSA PEM (<code>.pem</code>), PKCS#8, and auto-negotiates <code>rsa-sha2-512</code>, <code>rsa-sha2-256</code>, and legacy <code>ssh-rsa</code>.
+                </p>
               </div>
               <div>
                 <label class="block font-medium mb-1">Key Passphrase (Optional)</label>

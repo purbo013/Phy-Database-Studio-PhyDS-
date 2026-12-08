@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use russh::client;
-use russh_keys::key::PublicKey;
-use russh_keys::{decode_secret_key, load_secret_key, PublicKeyBase64};
+use russh_keys::key::{KeyPair, PublicKey, SignatureHash};
+use russh_keys::{decode_secret_key, PublicKeyBase64};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -207,38 +208,91 @@ async fn authenticate_handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    AppError::validation("SSH private key path is required for key authentication.")
+                    AppError::validation("SSH private key path or PEM content is required for key authentication.")
                 })?;
 
-            let key_pair = if raw_key_ref.contains("BEGIN ") {
-                decode_secret_key(raw_key_ref, passphrase).map_err(|e| {
-                    AppError::new(
-                        ErrorCategory::SshFailed,
-                        "Failed to decode SSH private key (verify format and passphrase).",
-                    )
-                    .with_detail(e.to_string())
-                })?
+            let effective_passphrase = passphrase.filter(|s| !s.is_empty());
+
+            let key_text = if raw_key_ref.contains("BEGIN ") {
+                raw_key_ref.replace("\r\n", "\n")
             } else {
                 let safe_path = validate_safe_file_path(raw_key_ref)?;
-                load_secret_key(safe_path, passphrase).map_err(|e| {
-                    AppError::new(
-                        ErrorCategory::SshFailed,
-                        "Failed to load SSH private key file (verify path and passphrase).",
-                    )
-                    .with_detail(e.to_string())
-                })?
+                std::fs::read_to_string(&safe_path)
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCategory::SshFailed,
+                            format!("Failed to read SSH private key file '{}'.", safe_path.display()),
+                        )
+                        .with_detail(e.to_string())
+                    })?
+                    .replace("\r\n", "\n")
             };
 
-            handle
-                .authenticate_publickey(username, Arc::new(key_pair))
-                .await
+            let key_pair = decode_secret_key(&key_text, effective_passphrase)
+                .or_else(|first_err| {
+                    if effective_passphrase.is_some() {
+                        decode_secret_key(&key_text, None).map_err(|_| first_err)
+                    } else {
+                        Err(first_err)
+                    }
+                })
                 .map_err(|e| {
                     AppError::new(
                         ErrorCategory::SshFailed,
-                        "SSH public-key authentication rejected by server.",
+                        "Failed to decode SSH private key (supports OpenSSH, RSA PEM, PKCS#8, Ed25519, ECDSA; verify format and passphrase).",
                     )
                     .with_detail(e.to_string())
-                })?
+                })?;
+
+            // For RSA keys, automatically negotiate rsa-sha2-512 -> rsa-sha2-256 -> legacy ssh-rsa (SHA1)
+            // so both modern OpenSSH 8.8+ and legacy servers accept RSA keys seamlessly.
+            if matches!(key_pair, KeyPair::RSA { .. }) {
+                let mut rsa_authed = false;
+                let mut last_err: Option<russh::Error> = None;
+                for hash in [
+                    SignatureHash::SHA2_512,
+                    SignatureHash::SHA2_256,
+                    SignatureHash::SHA1,
+                ] {
+                    let Some(candidate) = key_pair.with_signature_hash(hash) else {
+                        continue;
+                    };
+                    match handle
+                        .authenticate_publickey(username, Arc::new(candidate))
+                        .await
+                    {
+                        Ok(true) => {
+                            rsa_authed = true;
+                            break;
+                        }
+                        Ok(false) => continue,
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                if !rsa_authed {
+                    if let Some(e) = last_err {
+                        return Err(AppError::new(
+                            ErrorCategory::SshFailed,
+                            "SSH RSA public-key authentication rejected by server.",
+                        )
+                        .with_detail(e.to_string()));
+                    }
+                }
+                rsa_authed
+            } else {
+                handle
+                    .authenticate_publickey(username, Arc::new(key_pair))
+                    .await
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCategory::SshFailed,
+                            "SSH public-key authentication rejected by server.",
+                        )
+                        .with_detail(e.to_string())
+                    })?
+            }
         }
     };
 
@@ -269,6 +323,16 @@ async fn open_ssh_session(
     }
 
     let mut client_cfg = client::Config::default();
+    // Support both modern (Ed25519, ECDSA, rsa-sha2-512/256) and legacy ssh-rsa server host keys
+    client_cfg.preferred.key = Cow::Borrowed(&[
+        russh_keys::key::ED25519,
+        russh_keys::key::ECDSA_SHA2_NISTP256,
+        russh_keys::key::ECDSA_SHA2_NISTP384,
+        russh_keys::key::ECDSA_SHA2_NISTP521,
+        russh_keys::key::RSA_SHA2_512,
+        russh_keys::key::RSA_SHA2_256,
+        russh_keys::key::SSH_RSA,
+    ]);
     if let Some(keepalive) = cfg.keepalive_secs.filter(|v| *v > 0) {
         client_cfg.keepalive_interval = Some(Duration::from_secs(keepalive as u64));
     }

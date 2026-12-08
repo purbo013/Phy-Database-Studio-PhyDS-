@@ -8,7 +8,6 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
 
 use crate::connection::ManagedSession;
 use crate::error::{AppError, AppResult, ErrorCategory};
@@ -517,15 +516,16 @@ pub async fn run_restore(
         }
     }
 
-    // Option 2: Built-in statement-by-statement SQL Restore Engine
+    // Option 2: Built-in dynamic statement-by-statement SQL Restore Engine
     let script = String::from_utf8_lossy(&sql_bytes);
     let stmts = split_sql_statements(&script);
+    let target_db_opt = if target_db.is_empty() {
+        None
+    } else {
+        Some(target_db)
+    };
     let opts = QueryOptions {
-        database: if target_db.is_empty() {
-            None
-        } else {
-            Some(target_db)
-        },
+        database: target_db_opt.clone(),
         limit: None,
         timeout_secs: Some(300),
         confirmed_destructive: true,
@@ -533,27 +533,33 @@ pub async fn run_restore(
         explain_analyze: false,
     };
 
-    let mut executed = 0usize;
+    let (executed, _skipped, errors, notices) =
+        crate::import_export::execute_resilient_sql_statements(
+            session,
+            &stmts,
+            &opts,
+            target_db_opt.as_deref(),
+            None,
+            true,
+            true,
+            false,
+        )
+        .await;
+
     let mut warnings = Vec::new();
-    for (idx, s) in stmts.iter().enumerate() {
-        match session
-            .driver_session
-            .execute_query(&s.sql, &opts, CancellationToken::new())
-            .await
-        {
-            Ok(_) => executed += 1,
-            Err(e) => {
-                warnings.push(format!("Statement #{}: {}", idx + 1, e.message));
-                if warnings.len() >= 25 {
-                    warnings.push("Stopped after 25 statement errors.".into());
-                    break;
-                }
-            }
+    for n in notices {
+        let mut line = format!("[Info Data] {}", n.message);
+        if let Some(detail) = n.detail {
+            line.push_str(&format!(" ({})", detail));
         }
+        warnings.push(line);
+    }
+    for err in errors.into_iter().take(25) {
+        warnings.push(format!("Statement #{}: {}", err.row_number, err.reason));
     }
 
     Ok(RestoreResult {
-        method_used: "Built-in Rust SQL Restore Engine".to_string(),
+        method_used: "Built-in Rust SQL Restore Engine (Dynamic)".to_string(),
         statements_executed: executed,
         duration_ms: start.elapsed().as_millis() as u64,
         warnings,
