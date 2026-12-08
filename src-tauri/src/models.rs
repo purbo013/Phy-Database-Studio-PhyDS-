@@ -832,6 +832,10 @@ pub struct ImportColumnMapping {
     pub default_value: Option<String>,
 }
 
+fn default_import_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportExecuteRequest {
@@ -846,6 +850,10 @@ pub struct ImportExecuteRequest {
     pub error_policy: String, // "abort" | "skip_log"
     pub mappings: Vec<ImportColumnMapping>,
     pub preview_only: bool,
+    #[serde(default = "default_import_true")]
+    pub disable_fk_checks: bool,
+    #[serde(default = "default_import_true")]
+    pub tolerant_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -857,12 +865,26 @@ pub struct ImportRowError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImportDataNotice {
+    pub severity: String, // "info" | "warning"
+    pub category: String, // "missing_reference" | "missing_value" | "type_coercion" | "duplicate_handled" | "schema_adjusted" | "constraint_relaxed"
+    pub table: Option<String>,
+    pub column: Option<String>,
+    pub affected_count: usize,
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportExecutionReport {
     pub total_source_rows: usize,
     pub inserted_rows: usize,
     pub skipped_rows: usize,
     pub failed_rows: usize,
     pub errors: Vec<ImportRowError>,
+    #[serde(default)]
+    pub notices: Vec<ImportDataNotice>,
     pub generated_sql_preview: Vec<String>,
     pub duration_ms: u64,
 }

@@ -598,11 +598,29 @@ export interface ImportExecuteRequest {
   errorPolicy: 'abort' | 'skip_log';
   mappings: ImportColumnMapping[];
   previewOnly: boolean;
+  disableFkChecks?: boolean;
+  tolerantMode?: boolean;
 }
 
 export interface ImportRowError {
   rowNumber: number;
   reason: string;
+}
+
+export interface ImportDataNotice {
+  severity: 'info' | 'warning';
+  category:
+    | 'missing_reference'
+    | 'missing_value'
+    | 'type_coercion'
+    | 'duplicate_handled'
+    | 'schema_adjusted'
+    | 'constraint_relaxed';
+  table?: string | null;
+  column?: string | null;
+  affectedCount: number;
+  message: string;
+  detail?: string | null;
 }
 
 export interface ImportExecutionReport {
@@ -611,6 +629,7 @@ export interface ImportExecutionReport {
   skippedRows: number;
   failedRows: number;
   errors: ImportRowError[];
+  notices: ImportDataNotice[];
   generatedSqlPreview: string[];
   durationMs: number;
 }

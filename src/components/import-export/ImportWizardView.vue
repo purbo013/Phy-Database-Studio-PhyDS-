@@ -8,9 +8,11 @@ import {
   ClipboardPaste,
   FileSpreadsheet,
   FolderOpen,
+  Info,
   Loader2,
   Play,
   Save,
+  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-vue-next';
@@ -66,6 +68,8 @@ const confirmTruncate = ref(false);
 const conflictKeyInput = ref('id');
 const batchSize = ref(250);
 const errorPolicy = ref<'abort' | 'skip_log'>('skip_log');
+const disableFkChecks = ref(true);
+const tolerantMode = ref(true);
 
 const mappings = ref<ImportColumnMapping[]>([]);
 const templates = ref<ImportMappingTemplate[]>([]);
@@ -234,6 +238,8 @@ async function refreshSqlPreview() {
       errorPolicy: errorPolicy.value,
       mappings: mappings.value,
       previewOnly: true,
+      disableFkChecks: disableFkChecks.value,
+      tolerantMode: tolerantMode.value,
     });
     sqlPreviewStatements.value = dryRun.generatedSqlPreview;
   } catch (e) {
@@ -275,6 +281,8 @@ async function runImportNow() {
       errorPolicy: errorPolicy.value,
       mappings: mappings.value,
       previewOnly: false,
+      disableFkChecks: disableFkChecks.value,
+      tolerantMode: tolerantMode.value,
     });
     report.value = res;
     await connStore.loadObjects(
@@ -283,15 +291,38 @@ async function runImportNow() {
       targetSchema.value || connStore.activeSchema,
       true,
     );
+    const noticeCount = res.notices?.length ?? 0;
     toasts.push({
       kind: res.failedRows > 0 ? 'warning' : 'success',
-      title: `Import finished: ${res.insertedRows} inserted, ${res.failedRows} failed (${res.durationMs} ms)`,
+      title:
+        res.failedRows === 0 && noticeCount > 0
+          ? `Import selesai: ${res.insertedRows} masuk tanpa error, ${noticeCount} info kekurangan/penyesuaian data (${res.durationMs} ms)`
+          : `Import finished: ${res.insertedRows} inserted, ${res.failedRows} failed (${res.durationMs} ms)`,
     });
   } catch (e) {
     const err = normalizeAppError(e);
     toasts.push({ kind: 'error', title: err.message, detail: err.detail });
   } finally {
     executing.value = false;
+  }
+}
+
+function noticeCategoryLabel(category: string): string {
+  switch (category) {
+    case 'missing_reference':
+      return 'Kekurangan Data Referensi (FK)';
+    case 'missing_value':
+      return 'Nilai Kosong Diisi Otomatis';
+    case 'type_coercion':
+      return 'Penyesuaian Tipe Data';
+    case 'duplicate_handled':
+      return 'Duplikat Dilewati';
+    case 'schema_adjusted':
+      return 'Penyesuaian Skema';
+    case 'constraint_relaxed':
+      return 'Constraint Disesuaikan';
+    default:
+      return category;
   }
 }
 </script>
@@ -671,6 +702,35 @@ async function runImportNow() {
           </label>
         </div>
 
+        <!-- Dynamic & Integrity Controls (applies to SQL & structured formats) -->
+        <div class="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 grid grid-cols-1 md:grid-cols-2 gap-3">
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input v-model="tolerantMode" type="checkbox" class="rounded mt-0.5" />
+            <div>
+              <div class="font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                <ShieldCheck class="w-3.5 h-3.5 text-emerald-500" />
+                Dynamic Tolerant Mode (Masuk Tanpa Error)
+              </div>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Otomatis menangani nilai kosong, tipe data, duplikat, tabel yang sudah ada, dan strict SQL mode agar data tetap masuk.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input v-model="disableFkChecks" type="checkbox" class="rounded mt-0.5" />
+            <div>
+              <div class="font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                <Info class="w-3.5 h-3.5 text-amber-500" />
+                Bypass Foreign Key &amp; Audit Kekurangan Data
+              </div>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Nonaktifkan sementara cek Foreign Key saat impor, lalu tampilkan konfirmasi info data referensi yang kurang setelah data masuk.
+              </p>
+            </div>
+          </label>
+        </div>
+
         <div class="space-y-1.5">
           <div class="font-semibold text-slate-500">Generated SQL Preview (Sample Batch)</div>
           <pre class="p-3.5 rounded-xl bg-slate-950 text-emerald-300 font-mono text-[11px] max-h-52 overflow-auto">{{ sqlPreviewStatements.join('\n\n') }}</pre>
@@ -694,7 +754,7 @@ async function runImportNow() {
           v-if="report"
           class="p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/5 space-y-3"
         >
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between flex-wrap gap-2">
             <div class="flex items-center gap-2 font-bold text-sm text-emerald-600 dark:text-emerald-400">
               <CheckCircle2 class="w-5 h-5" />
               Import Completed in {{ report.durationMs }} ms
@@ -703,7 +763,58 @@ async function runImportNow() {
               <span>Source: <strong>{{ report.totalSourceRows }}</strong></span>
               <span class="text-emerald-500">Inserted: <strong>{{ report.insertedRows }}</strong></span>
               <span class="text-amber-500">Skipped: <strong>{{ report.skippedRows }}</strong></span>
+              <span v-if="report.notices && report.notices.length > 0" class="text-sky-500">
+                Notices: <strong>{{ report.notices.length }}</strong>
+              </span>
               <span class="text-rose-500">Failed: <strong>{{ report.failedRows }}</strong></span>
+            </div>
+          </div>
+
+          <!-- Missing Data / Adjustment Confirmation Notices -->
+          <div v-if="report.notices && report.notices.length > 0" class="space-y-2">
+            <div class="flex items-center justify-between">
+              <div class="font-semibold text-amber-600 dark:text-amber-400 inline-flex items-center gap-1.5">
+                <AlertTriangle class="w-4 h-4" />
+                Konfirmasi Info Kekurangan &amp; Penyesuaian Data ({{ report.notices.length }})
+              </div>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
+                Data Tetap Masuk
+              </span>
+            </div>
+            <div class="max-h-56 overflow-auto rounded-lg border border-amber-500/30 bg-slate-950 p-3 space-y-2">
+              <div
+                v-for="(notice, nIdx) in report.notices"
+                :key="nIdx"
+                class="p-2.5 rounded-lg border text-[11px] space-y-1"
+                :class="
+                  notice.severity === 'warning'
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                    : 'border-sky-500/30 bg-sky-500/10 text-sky-200'
+                "
+              >
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span
+                    class="px-1.5 py-0.5 rounded font-semibold text-[10px]"
+                    :class="
+                      notice.severity === 'warning'
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'bg-sky-500/20 text-sky-300'
+                    "
+                  >
+                    {{ noticeCategoryLabel(notice.category) }}
+                  </span>
+                  <span v-if="notice.table" class="font-mono text-slate-300">
+                    {{ notice.table }}<template v-if="notice.column">.{{ notice.column }}</template>
+                  </span>
+                  <span class="ml-auto font-mono text-[10px] text-slate-400">
+                    {{ notice.affectedCount }} baris/item
+                  </span>
+                </div>
+                <div class="leading-relaxed">{{ notice.message }}</div>
+                <div v-if="notice.detail" class="font-mono text-[10px] text-slate-400 break-all">
+                  {{ notice.detail }}
+                </div>
+              </div>
             </div>
           </div>
 
