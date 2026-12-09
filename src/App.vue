@@ -4,12 +4,15 @@ import {
   Activity,
   Archive,
   ArrowLeftRight,
+  ChevronDown,
   Code2,
+  Copy,
   Download,
   GitCompare,
   Layers,
   Loader2,
   Network,
+  Pencil,
   Pin,
   Plus,
   RotateCcw,
@@ -35,6 +38,7 @@ import AppLockOverlay from '@/components/layout/AppLockOverlay.vue';
 import SettingsModal from '@/components/layout/SettingsModal.vue';
 import WorkspaceManagerModal from '@/components/layout/WorkspaceManagerModal.vue';
 import CommandPaletteModal from '@/components/layout/CommandPaletteModal.vue';
+import GlobalLogsDrawer from '@/components/layout/GlobalLogsDrawer.vue';
 import StatusBar from '@/components/layout/StatusBar.vue';
 import TopToolbar from '@/components/layout/TopToolbar.vue';
 import MonitoringView from '@/components/monitoring/MonitoringView.vue';
@@ -45,6 +49,7 @@ import TableDesignerView from '@/components/structure/TableDesignerView.vue';
 import { useActivityStore } from '@/stores/activityStore';
 import { useAppLockStore } from '@/stores/appLockStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { useLogStore } from '@/stores/logStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type { ConnectionProfile } from '@/types/database';
@@ -52,6 +57,7 @@ import type { ConnectionProfile } from '@/types/database';
 const activityStore = useActivityStore();
 const appLockStore = useAppLockStore();
 const connStore = useConnectionStore();
+const logStore = useLogStore();
 const workspaceStore = useWorkspaceStore();
 const settingsStore = useSettingsStore();
 
@@ -77,16 +83,37 @@ const bottomHeight = ref(readSavedNumber('phyds:bottomHeight', 285, 150, 560));
 let resizingSidebar = false;
 let resizingBottom = false;
 
-const tabCtxMenu = ref<{ x: number; y: number; tabId: string; pinned: boolean } | null>(null);
+const tabCtxMenu = ref<{ x: number; y: number; tabId: string; pinned: boolean; kind: string } | null>(null);
+const renamingTabId = ref<string | null>(null);
+const renameDraft = ref('');
+const openTabsMenuOpen = ref(false);
 
-function openTabContextMenu(e: MouseEvent, tabId: string, pinned: boolean) {
+function openTabContextMenu(e: MouseEvent, tabId: string, pinned: boolean, kind: string) {
   const x = Math.min(e.clientX, window.innerWidth - 210);
-  const y = Math.min(e.clientY, window.innerHeight - 240);
-  tabCtxMenu.value = { x: Math.max(8, x), y: Math.max(8, y), tabId, pinned };
+  const y = Math.min(e.clientY, window.innerHeight - 280);
+  openTabsMenuOpen.value = false;
+  tabCtxMenu.value = { x: Math.max(8, x), y: Math.max(8, y), tabId, pinned, kind };
 }
 
 function closeTabContextMenu() {
   tabCtxMenu.value = null;
+  openTabsMenuOpen.value = false;
+}
+
+function startRenameTab(tabId: string, currentTitle: string) {
+  renamingTabId.value = tabId;
+  renameDraft.value = currentTitle;
+}
+
+function commitRenameTab() {
+  if (renamingTabId.value) {
+    workspaceStore.renameTab(renamingTabId.value, renameDraft.value);
+    renamingTabId.value = null;
+  }
+}
+
+function cancelRenameTab() {
+  renamingTabId.value = null;
 }
 
 function openNewConnection() {
@@ -128,10 +155,26 @@ function onPointerUp() {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') tabCtxMenu.value = null;
+  if (e.key === 'Escape') {
+    tabCtxMenu.value = null;
+    openTabsMenuOpen.value = false;
+    cancelRenameTab();
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     commandPaletteOpen.value = !commandPaletteOpen.value;
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Tab') {
+    e.preventDefault();
+    workspaceStore.cycleTab(e.shiftKey ? -1 : 1);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
+    if (workspaceStore.activeTab && !workspaceStore.activeTab.pinned) {
+      e.preventDefault();
+      workspaceStore.closeTab(workspaceStore.activeTab.id);
+    }
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't' && e.shiftKey) {
@@ -152,6 +195,15 @@ function onUserActivity() {
   appLockStore.touchActivity();
 }
 
+function onWindowError(e: ErrorEvent) {
+  logStore.record('ERROR', 'runtime', `Uncaught error: ${e.message}`);
+}
+
+function onUnhandledRejection(e: PromiseRejectionEvent) {
+  const reason = e.reason instanceof Error ? e.reason.message : String(e.reason);
+  logStore.record('ERROR', 'runtime', `Unhandled rejection: ${reason}`);
+}
+
 onMounted(async () => {
   window.addEventListener('mousemove', onPointerMove);
   window.addEventListener('mouseup', onPointerUp);
@@ -159,9 +211,12 @@ onMounted(async () => {
   window.addEventListener('click', closeTabContextMenu);
   window.addEventListener('pointerdown', onUserActivity);
   window.addEventListener('keydown', onUserActivity);
+  window.addEventListener('error', onWindowError);
+  window.addEventListener('unhandledrejection', onUnhandledRejection);
   idleTimer = window.setInterval(() => appLockStore.checkIdle(), 15_000);
   await settingsStore.load();
   await connStore.loadAll();
+  await logStore.refreshFromBackend();
 });
 
 onBeforeUnmount(() => {
@@ -171,6 +226,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', closeTabContextMenu);
   window.removeEventListener('pointerdown', onUserActivity);
   window.removeEventListener('keydown', onUserActivity);
+  window.removeEventListener('error', onWindowError);
+  window.removeEventListener('unhandledrejection', onUnhandledRejection);
   if (idleTimer !== null) window.clearInterval(idleTimer);
 });
 </script>
@@ -210,48 +267,107 @@ onBeforeUnmount(() => {
       <main class="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         <!-- Multi-Tab Strip -->
         <div
-          class="h-9 px-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-surface-900 flex items-center justify-between gap-2 select-none"
+          class="h-9 px-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-surface-900 flex items-center justify-between gap-2 select-none relative"
         >
-          <div class="flex items-center gap-1 overflow-x-auto no-scrollbar py-1">
-            <span
-              v-if="connStore.activeSession"
-              class="px-2 py-0.5 mr-1 rounded bg-slate-200/80 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 max-w-[140px] truncate"
-              :title="`Tabs for ${connStore.activeSession.profileName}`"
+          <div class="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 min-w-0 flex-1">
+            <!-- Scope Toggle (when multiple connections are active) -->
+            <button
+              v-if="connStore.sessions.length > 1"
+              type="button"
+              class="px-2 py-0.5 mr-1 rounded border text-[10px] font-semibold shrink-0 transition"
+              :class="
+                workspaceStore.tabScopeMode === 'current'
+                  ? 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                  : 'border-slate-300 dark:border-slate-700 bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              "
+              :title="
+                workspaceStore.tabScopeMode === 'all'
+                  ? 'Showing all open tabs. Click to filter to active connection only.'
+                  : 'Showing active connection tabs only. Click to show all open tabs.'
+              "
+              @click="
+                workspaceStore.tabScopeMode =
+                  workspaceStore.tabScopeMode === 'all' ? 'current' : 'all'
+              "
             >
-              {{ connStore.activeSession.profileName }}
-            </span>
+              {{
+                workspaceStore.tabScopeMode === 'all'
+                  ? `All (${workspaceStore.tabs.length})`
+                  : connStore.activeSession?.profileName ?? 'Current'
+              }}
+            </button>
+
             <div
               v-for="tab in workspaceStore.visibleTabs"
               :key="tab.id"
-              class="group flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer border transition shrink-0"
+              :title="workspaceStore.tabConnectionMeta(tab).tooltip"
+              class="group flex items-center gap-1.5 px-2.5 py-1 rounded-t-md text-xs cursor-pointer border-x border-t transition shrink-0 relative"
               :class="
                 workspaceStore.activeTabId === tab.id
-                  ? 'bg-white dark:bg-surface-950 border-slate-300 dark:border-slate-700 text-blue-600 dark:text-blue-400 font-semibold shadow-2xs'
-                  : 'border-transparent text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
+                  ? 'bg-white dark:bg-surface-950 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white font-semibold shadow-2xs'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
               "
-              @click="workspaceStore.activeTabId = tab.id"
+              :style="
+                workspaceStore.activeTabId === tab.id
+                  ? {
+                      borderTopWidth: '2px',
+                      borderTopColor: workspaceStore.tabConnectionMeta(tab).color || '#3b82f6',
+                    }
+                  : undefined
+              "
+              @click="workspaceStore.selectTab(tab.id)"
+              @dblclick.stop="tab.kind === 'sql' && startRenameTab(tab.id, tab.title)"
               @auxclick.middle.prevent="workspaceStore.closeTab(tab.id)"
-              @contextmenu.prevent.stop="openTabContextMenu($event, tab.id, tab.pinned)"
+              @contextmenu.prevent.stop="openTabContextMenu($event, tab.id, tab.pinned, tab.kind)"
             >
+              <!-- Connection Color Dot -->
+              <span
+                v-if="workspaceStore.tabConnectionMeta(tab).color"
+                class="w-1.5 h-1.5 rounded-full shrink-0"
+                :style="{ backgroundColor: workspaceStore.tabConnectionMeta(tab).color! }"
+              />
+
               <Loader2
                 v-if="tab.runningQueryId"
-                class="w-3.5 h-3.5 animate-spin text-blue-500"
+                class="w-3.5 h-3.5 animate-spin text-blue-500 shrink-0"
               />
-              <Code2 v-else-if="tab.kind === 'sql'" class="w-3.5 h-3.5 text-blue-500" />
-              <Table2 v-else-if="tab.kind === 'table-data'" class="w-3.5 h-3.5 text-emerald-500" />
-              <Wrench v-else-if="tab.kind === 'table-designer'" class="w-3.5 h-3.5 text-amber-500" />
-              <Network v-else-if="tab.kind === 'erd'" class="w-3.5 h-3.5 text-cyan-500" />
-              <Activity v-else-if="tab.kind === 'monitoring'" class="w-3.5 h-3.5 text-purple-400" />
-              <Shield v-else-if="tab.kind === 'users'" class="w-3.5 h-3.5 text-rose-400" />
-              <Upload v-else-if="tab.kind === 'import'" class="w-3.5 h-3.5 text-emerald-500" />
-              <Download v-else-if="tab.kind === 'export'" class="w-3.5 h-3.5 text-sky-500" />
-              <Archive v-else-if="tab.kind === 'backup'" class="w-3.5 h-3.5 text-amber-400" />
-              <GitCompare v-else-if="tab.kind === 'compare'" class="w-3.5 h-3.5 text-indigo-500" />
-              <ArrowLeftRight v-else-if="tab.kind === 'transfer'" class="w-3.5 h-3.5 text-teal-500" />
-              <Layers v-else class="w-3.5 h-3.5 text-indigo-400" />
+              <Code2 v-else-if="tab.kind === 'sql'" class="w-3.5 h-3.5 text-blue-500 shrink-0" />
+              <Table2 v-else-if="tab.kind === 'table-data'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <Wrench v-else-if="tab.kind === 'table-designer'" class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <Network v-else-if="tab.kind === 'erd'" class="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+              <Activity v-else-if="tab.kind === 'monitoring'" class="w-3.5 h-3.5 text-purple-400 shrink-0" />
+              <Shield v-else-if="tab.kind === 'users'" class="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <Upload v-else-if="tab.kind === 'import'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <Download v-else-if="tab.kind === 'export'" class="w-3.5 h-3.5 text-sky-500 shrink-0" />
+              <Archive v-else-if="tab.kind === 'backup'" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <GitCompare v-else-if="tab.kind === 'compare'" class="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+              <ArrowLeftRight v-else-if="tab.kind === 'transfer'" class="w-3.5 h-3.5 text-teal-500 shrink-0" />
+              <Layers v-else class="w-3.5 h-3.5 text-indigo-400 shrink-0" />
 
-              <span class="max-w-[160px] truncate">{{ tab.title }}</span>
-              <span v-if="tab.dirty" class="w-1.5 h-1.5 rounded-full bg-amber-400" title="Unsaved SQL" />
+              <!-- Inline Rename Input for SQL Tabs -->
+              <input
+                v-if="renamingTabId === tab.id"
+                v-model="renameDraft"
+                type="text"
+                class="w-28 px-1 py-0 rounded border border-blue-500 bg-white dark:bg-surface-900 text-xs focus:outline-none"
+                @click.stop
+                @keydown.enter.prevent="commitRenameTab"
+                @keydown.escape.prevent="cancelRenameTab"
+                @blur="commitRenameTab"
+              />
+              <span v-else class="max-w-[150px] truncate">{{ tab.title }}</span>
+              <span
+                v-if="
+                  renamingTabId !== tab.id &&
+                  connStore.sessions.length > 1 &&
+                  workspaceStore.tabScopeMode === 'all' &&
+                  workspaceStore.tabConnectionMeta(tab).profileName
+                "
+                class="text-[10px] font-normal text-slate-400 max-w-[80px] truncate hidden sm:inline"
+              >
+                · {{ workspaceStore.tabConnectionMeta(tab).profileName }}
+              </span>
+              <span v-if="tab.dirty" class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title="Unsaved SQL" />
 
               <button
                 type="button"
@@ -266,8 +382,9 @@ onBeforeUnmount(() => {
               <button
                 v-if="!tab.pinned"
                 type="button"
-                title="Close Tab"
-                class="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-rose-500/20 hover:text-rose-500"
+                title="Close Tab (Ctrl+W)"
+                class="opacity-50 group-hover:opacity-100 p-0.5 rounded hover:bg-rose-500/20 hover:text-rose-500"
+                :class="workspaceStore.activeTabId === tab.id ? 'opacity-80' : ''"
                 @click.stop="workspaceStore.closeTab(tab.id)"
               >
                 <X class="w-3 h-3" />
@@ -277,7 +394,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               title="New SQL Editor Tab (Ctrl+N)"
-              class="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500"
+              class="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 shrink-0"
               @click="
                 workspaceStore.newSqlTab({
                   sessionId: connStore.activeSessionId,
@@ -290,16 +407,77 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <button
-            v-if="workspaceStore.closedTabsStack.length > 0"
-            type="button"
-            title="Reopen Closed Tab (Ctrl+Shift+T)"
-            class="px-2 py-0.5 rounded text-[11px] text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 inline-flex items-center gap-1 shrink-0"
-            @click="workspaceStore.restoreLastClosedTab"
+          <div class="flex items-center gap-1 shrink-0">
+            <button
+              v-if="workspaceStore.closedTabsStack.length > 0"
+              type="button"
+              title="Reopen Closed Tab (Ctrl+Shift+T)"
+              class="px-2 py-0.5 rounded text-[11px] text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 inline-flex items-center gap-1 shrink-0"
+              @click="workspaceStore.restoreLastClosedTab"
+            >
+              <RotateCcw class="w-3 h-3" />
+              <span class="hidden md:inline">Restore</span>
+            </button>
+
+            <!-- Open Tabs Dropdown List -->
+            <button
+              v-if="workspaceStore.visibleTabs.length > 1"
+              type="button"
+              title="List all open tabs"
+              class="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 inline-flex items-center gap-0.5 text-[10px]"
+              @click.stop="openTabsMenuOpen = !openTabsMenuOpen"
+            >
+              <span>{{ workspaceStore.visibleTabs.length }}</span>
+              <ChevronDown class="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <!-- Open Tabs Dropdown Popover -->
+          <div
+            v-if="openTabsMenuOpen"
+            class="absolute right-2 top-9 z-50 w-72 max-h-80 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl py-1 text-xs"
+            @click.stop
           >
-            <RotateCcw class="w-3 h-3" />
-            Restore Tab
-          </button>
+            <div class="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 border-b border-slate-200 dark:border-slate-800">
+              Open Tabs ({{ workspaceStore.visibleTabs.length }})
+            </div>
+            <button
+              v-for="t in workspaceStore.visibleTabs"
+              :key="t.id"
+              type="button"
+              class="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-slate-800"
+              :class="workspaceStore.activeTabId === t.id ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400 font-semibold' : ''"
+              @click="
+                workspaceStore.selectTab(t.id);
+                openTabsMenuOpen = false;
+              "
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  :style="{ backgroundColor: workspaceStore.tabConnectionMeta(t).color || '#64748b' }"
+                />
+                <div class="min-w-0">
+                  <div class="truncate">{{ t.title }}</div>
+                  <div
+                    v-if="workspaceStore.tabConnectionMeta(t).profileName || t.database"
+                    class="text-[10px] text-slate-400 truncate font-normal"
+                  >
+                    {{ workspaceStore.tabConnectionMeta(t).profileName }}
+                    <span v-if="t.database"> · {{ t.database }}</span>
+                  </div>
+                </div>
+              </div>
+              <span
+                v-if="!t.pinned"
+                class="p-0.5 rounded hover:bg-rose-500/20 hover:text-rose-500 text-slate-400 shrink-0"
+                title="Close Tab"
+                @click.stop="workspaceStore.closeTab(t.id)"
+              >
+                <X class="w-3 h-3" />
+              </span>
+            </button>
+          </div>
         </div>
 
         <!-- Active Tab Body -->
@@ -414,6 +592,9 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
+    <!-- Global Activity & Error Logs Drawer -->
+    <GlobalLogsDrawer />
+
     <!-- Bottom Status Bar -->
     <StatusBar />
 
@@ -433,6 +614,30 @@ onBeforeUnmount(() => {
       class="fixed z-50 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-surface-900 shadow-2xl py-1 text-xs"
       @click.stop="closeTabContextMenu"
     >
+      <template v-if="tabCtxMenu.kind === 'sql'">
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="
+            startRenameTab(
+              tabCtxMenu.tabId,
+              workspaceStore.tabs.find((t) => t.id === tabCtxMenu?.tabId)?.title ?? '',
+            )
+          "
+        >
+          <Pencil class="w-3.5 h-3.5 text-blue-500 shrink-0" />
+          <span>Rename Tab</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="workspaceStore.duplicateSqlTab(tabCtxMenu.tabId)"
+        >
+          <Copy class="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <span>Duplicate Tab</span>
+        </button>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+      </template>
       <button
         type="button"
         class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"

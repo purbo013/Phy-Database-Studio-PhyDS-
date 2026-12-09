@@ -522,7 +522,7 @@ async function handleDuplicate(profile: ConnectionProfile) {
   const dup = await connStore.duplicateProfile(profile.id);
   toasts.push({
     kind: 'info',
-    title: `Duplicated '${dup.name}' (passwords excluded for safety)`,
+    title: `Duplicated '${dup.name}'`,
   });
 }
 
@@ -810,6 +810,13 @@ async function confirmDeleteNow() {
                 "
               >
                 <span>{{ engineLabel(prof.engine) }}</span>
+                <span
+                  v-if="prof.vpn?.enabled && prof.vpn.provider !== 'none'"
+                  :title="`Local Isolated VPN/Proxy (${prof.vpn.provider})`"
+                  class="px-1 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-semibold text-[9px] uppercase shrink-0"
+                >
+                  {{ prof.vpn.provider === 'wireguard' ? 'WG' : prof.vpn.provider === 'openvpn' ? 'OVPN' : prof.vpn.provider === 'tailscale' ? 'TS' : prof.vpn.provider === 'http_proxy' ? 'PROXY' : 'SOCKS5' }}
+                </span>
                 <span
                   v-if="prof.httpTunnel?.enabled"
                   class="px-1 rounded bg-violet-500/15 text-violet-600 dark:text-violet-400 font-semibold text-[9px] shrink-0"

@@ -110,6 +110,79 @@ const editedCells = reactive<Record<string, Record<string, unknown>>>({});
 const deletedRows = reactive<Record<number, boolean>>({});
 const insertedRows = ref<Record<string, unknown>[]>([]);
 const selectedRowIdx = ref<number | null>(null);
+const checkedRows = reactive<Record<number, boolean>>({});
+const lastCheckedRowIdx = ref<number | null>(null);
+const bulkDeleteConfirmOpen = ref(false);
+const bulkCascadeDelete = ref(false);
+const fkCascadeModal = ref<{ message: string; detail?: string | null } | null>(null);
+
+const checkedRowIndices = computed<number[]>(() =>
+  Object.keys(checkedRows)
+    .map(Number)
+    .filter((idx) => checkedRows[idx])
+    .sort((a, b) => a - b),
+);
+const checkedRowCount = computed(() => checkedRowIndices.value.length);
+const allPageRowsChecked = computed(() => {
+  const len = pageData.value?.rows.length ?? 0;
+  return len > 0 && checkedRowCount.value === len;
+});
+const somePageRowsChecked = computed(() => {
+  const len = pageData.value?.rows.length ?? 0;
+  return checkedRowCount.value > 0 && checkedRowCount.value < len;
+});
+
+function clearCheckedRows() {
+  Object.keys(checkedRows).forEach((k) => delete checkedRows[Number(k)]);
+  lastCheckedRowIdx.value = null;
+}
+
+function toggleCheckAllPageRows(checked: boolean) {
+  clearCheckedRows();
+  if (!checked || !pageData.value) return;
+  for (let i = 0; i < pageData.value.rows.length; i++) {
+    checkedRows[i] = true;
+  }
+}
+
+function toggleCheckRow(rIdx: number, e: MouseEvent) {
+  const nextVal = (e.target as HTMLInputElement).checked;
+  if (e.shiftKey && lastCheckedRowIdx.value !== null) {
+    const start = Math.min(lastCheckedRowIdx.value, rIdx);
+    const end = Math.max(lastCheckedRowIdx.value, rIdx);
+    for (let i = start; i <= end; i++) {
+      checkedRows[i] = nextVal;
+    }
+  } else {
+    checkedRows[rIdx] = nextVal;
+  }
+  lastCheckedRowIdx.value = rIdx;
+}
+
+function requestBulkDelete() {
+  if (checkedRowCount.value === 0) return;
+  if (!canEditTable()) return;
+  bulkCascadeDelete.value = false;
+  bulkDeleteConfirmOpen.value = true;
+}
+
+async function confirmBulkDelete(executeImmediately: boolean) {
+  const cascade = bulkCascadeDelete.value;
+  bulkDeleteConfirmOpen.value = false;
+  if (checkedRowCount.value === 0) return;
+  for (const idx of checkedRowIndices.value) {
+    deletedRows[idx] = true;
+  }
+  clearCheckedRows();
+  if (executeImmediately) {
+    await applyPendingChanges(cascade);
+  } else {
+    toasts.push({
+      kind: 'info',
+      title: 'Baris ditandai untuk dihapus. Klik Apply Changes atau Preview SQL untuk mengeksekusi.',
+    });
+  }
+}
 
 const editingCell = ref<{ rowIdx: number; colIdx: number; draft: string; isNull: boolean } | null>(
   null,
@@ -152,6 +225,7 @@ function clearPendingChanges() {
   Object.keys(deletedRows).forEach((k) => delete deletedRows[Number(k)]);
   insertedRows.value = [];
   editingCell.value = null;
+  clearCheckedRows();
 }
 
 async function fetchPage() {
@@ -415,9 +489,21 @@ async function previewPendingSql() {
   }
 }
 
-async function applyPendingChanges() {
+function isForeignKeyViolation(err: { message: string; detail?: string | null }): boolean {
+  const hay = `${err.message} ${err.detail ?? ''}`.toLowerCase();
+  return (
+    hay.includes('violates foreign key') ||
+    hay.includes('foreign key constraint') ||
+    hay.includes('reference constraint') ||
+    hay.includes('1451') ||
+    hay.includes('23503')
+  );
+}
+
+async function applyPendingChanges(cascadeDelete = false) {
   if (!session.value) return;
   applyingCrud.value = true;
+  fkCascadeModal.value = null;
   try {
     const mutations = buildMutations();
     if (mutations.length === 0) return;
@@ -425,27 +511,43 @@ async function applyPendingChanges() {
       table: tableRef.value,
       mutations,
       allowUnsafeWithoutPk: allowUnsafeKeylessEdit.value,
+      cascadeDelete,
     });
     sqlPreviewModal.value = null;
     toasts.push({
       kind: 'success',
-      title: `Applied ${mutations.length} row change(s) to ${tableRef.value.table}`,
+      title: cascadeDelete
+        ? `Berhasil menghapus ${mutations.length} baris beserta data terkait (Cascade) pada ${tableRef.value.table}`
+        : `Applied ${mutations.length} row change(s) to ${tableRef.value.table}`,
     });
     await fetchPage();
   } catch (e) {
     const err = normalizeAppError(e);
-    toasts.push({ kind: 'error', title: err.message, detail: err.detail });
+    const hasDeletes = buildMutations().some((m) => m.kind === 'delete');
+    if (!cascadeDelete && hasDeletes && isForeignKeyViolation(err)) {
+      fkCascadeModal.value = { message: err.message, detail: err.detail };
+    } else {
+      toasts.push({ kind: 'error', title: err.message, detail: err.detail });
+    }
   } finally {
     applyingCrud.value = false;
   }
 }
 
 function copySelectedRowAs(format: 'sql' | 'json' | 'csv') {
-  if (selectedRowIdx.value === null || !pageData.value) return;
+  if (!pageData.value) return;
+  const targetIndices =
+    checkedRowCount.value > 0
+      ? checkedRowIndices.value
+      : selectedRowIdx.value !== null
+        ? [selectedRowIdx.value]
+        : [];
+  if (targetIndices.length === 0) return;
   const quote = session.value?.capabilities.identifierQuote ?? '`';
+  const rows = targetIndices.map((i) => pageData.value!.rows[i]);
   const text = formatRowsForClipboard(
     pageData.value.columns,
-    [pageData.value.rows[selectedRowIdx.value]],
+    rows,
     format,
     tableRef.value.table,
     quote,
@@ -453,7 +555,7 @@ function copySelectedRowAs(format: 'sql' | 'json' | 'csv') {
   navigator.clipboard.writeText(text);
   toasts.push({
     kind: 'info',
-    title: `Copied selected row as ${format === 'sql' ? 'SQL INSERT' : format.toUpperCase()}`,
+    title: `Copied ${rows.length} row(s) as ${format === 'sql' ? 'SQL INSERT' : format.toUpperCase()}`,
   });
 }
 
@@ -643,7 +745,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
 
             <button
               type="button"
-              :disabled="selectedRowIdx === null"
+              :disabled="selectedRowIdx === null && checkedRowCount === 0"
               class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
               @click="rowActionsOpen = false; copySelectedRowAs('sql')"
             >
@@ -653,7 +755,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
 
             <button
               type="button"
-              :disabled="selectedRowIdx === null"
+              :disabled="selectedRowIdx === null && checkedRowCount === 0"
               class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
               @click="rowActionsOpen = false; copySelectedRowAs('json')"
             >
@@ -663,7 +765,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
 
             <button
               type="button"
-              :disabled="selectedRowIdx === null"
+              :disabled="selectedRowIdx === null && checkedRowCount === 0"
               class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent flex items-center gap-2"
               @click="rowActionsOpen = false; copySelectedRowAs('csv')"
             >
@@ -672,6 +774,30 @@ function copyCellValue(rIdx: number, cIdx: number) {
             </button>
           </div>
         </div>
+
+        <!-- Bulk Selection Actions -->
+        <template v-if="checkedRowCount > 0">
+          <div class="h-4 w-px bg-slate-300 dark:bg-slate-700 mx-1" />
+          <span class="px-2 py-1 rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 font-semibold">
+            {{ checkedRowCount }} dipilih
+          </span>
+          <button
+            type="button"
+            class="px-2.5 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-semibold inline-flex items-center gap-1"
+            @click="requestBulkDelete"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            Hapus Masal ({{ checkedRowCount }})
+          </button>
+          <button
+            type="button"
+            title="Batal pilih semua"
+            class="p-1.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500"
+            @click="clearCheckedRows"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </template>
       </div>
 
       <!-- Right Actions: Pending CRUD + Structure + Export -->
@@ -694,7 +820,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
             type="button"
             :disabled="applyingCrud"
             class="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-65 text-white font-semibold inline-flex items-center gap-1"
-            @click="applyPendingChanges"
+            @click="applyPendingChanges(false)"
           >
             <Loader2 v-if="applyingCrud" class="w-3.5 h-3.5 animate-spin" />
             <Check v-else class="w-3.5 h-3.5" />
@@ -793,6 +919,16 @@ function copyCellValue(rIdx: number, cIdx: number) {
       <table v-if="pageData" class="w-full border-collapse text-left font-mono text-[11px]">
         <thead class="sticky top-0 z-10 bg-slate-100 dark:bg-surface-850 border-b border-slate-200 dark:border-slate-700 select-none">
           <tr>
+            <th class="px-2 py-1.5 w-8 text-center border-r border-slate-200 dark:border-slate-800">
+              <input
+                type="checkbox"
+                class="rounded cursor-pointer accent-blue-500"
+                title="Pilih semua baris di halaman ini"
+                :checked="allPageRowsChecked"
+                :indeterminate="somePageRowsChecked"
+                @change="toggleCheckAllPageRows(($event.target as HTMLInputElement).checked)"
+              />
+            </th>
             <th class="px-2.5 py-1.5 w-10 text-slate-400 font-normal border-r border-slate-200 dark:border-slate-800">#</th>
             <th
               v-for="{ col } in visibleColumnEntries"
@@ -829,6 +965,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
             :key="`ins-${insIdx}`"
             class="bg-emerald-500/10 border-b border-emerald-500/30"
           >
+            <td class="px-2 py-1 text-center border-r border-emerald-500/20" />
             <td class="px-2.5 py-1 text-emerald-500 font-bold border-r border-emerald-500/20">+</td>
             <td
               v-for="{ col } in visibleColumnEntries"
@@ -852,12 +989,26 @@ function copyCellValue(rIdx: number, cIdx: number) {
             :class="[
               deletedRows[rIdx]
                 ? 'bg-rose-500/15 line-through opacity-60'
+                : checkedRows[rIdx]
+                ? 'bg-blue-500/10'
                 : selectedRowIdx === rIdx
                 ? 'bg-blue-500/15'
                 : 'hover:bg-slate-50 dark:hover:bg-surface-900/60',
             ]"
             @click="selectedRowIdx = rIdx"
           >
+            <td
+              class="px-2 py-1 text-center border-r border-slate-100 dark:border-slate-800/70"
+              @click.stop
+            >
+              <input
+                type="checkbox"
+                class="rounded cursor-pointer accent-blue-500"
+                title="Pilih baris (Shift+Klik untuk pilih rentang)"
+                :checked="Boolean(checkedRows[rIdx])"
+                @click="toggleCheckRow(rIdx, $event)"
+              />
+            </td>
             <td class="px-2 py-1 text-slate-400 border-r border-slate-100 dark:border-slate-800/70 whitespace-nowrap">
               <div class="flex items-center justify-between gap-1.5">
                 <span>{{ (page - 1) * pageSize + rIdx + 1 }}</span>
@@ -1113,6 +1264,105 @@ function copyCellValue(rIdx: number, cIdx: number) {
       </div>
     </div>
 
+    <!-- Bulk Delete Confirmation Modal -->
+    <div
+      v-if="bulkDeleteConfirmOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+    >
+      <div class="w-full max-w-md rounded-xl border border-rose-500/40 bg-white dark:bg-surface-900 p-5 space-y-4 shadow-2xl">
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-full bg-rose-500/15 text-rose-500 shrink-0">
+            <Trash2 class="w-5 h-5" />
+          </div>
+          <div class="space-y-1">
+            <h3 class="text-sm font-bold text-slate-900 dark:text-white">
+              Konfirmasi Hapus Masal ({{ checkedRowCount }} Baris)
+            </h3>
+            <p class="text-xs text-slate-600 dark:text-slate-300">
+              Anda memilih <strong>{{ checkedRowCount }} baris</strong> dari tabel
+              <code class="text-rose-500">{{ tableRef.table }}</code>.
+              Pilih <strong>Hapus Sekarang</strong> untuk langsung menghapus dari database, atau <strong>Tandai Pending</strong> untuk meninjau SQL terlebih dahulu.
+            </p>
+            <label class="flex items-start gap-2 pt-2 cursor-pointer text-xs text-amber-600 dark:text-amber-400">
+              <input v-model="bulkCascadeDelete" type="checkbox" class="rounded mt-0.5 accent-amber-500" />
+              <span>Hapus sekalian data terkait di tabel lain (Cascade Foreign Key)</span>
+            </label>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            @click="bulkDeleteConfirmOpen = false"
+          >
+            Batal
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 font-semibold"
+            @click="confirmBulkDelete(false)"
+          >
+            Tandai Pending
+          </button>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold inline-flex items-center gap-1.5"
+            @click="confirmBulkDelete(true)"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            Hapus Sekarang
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Foreign Key Cascade Delete Prompt Modal -->
+    <div
+      v-if="fkCascadeModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4"
+    >
+      <div class="w-full max-w-lg rounded-xl border border-amber-500/40 bg-white dark:bg-surface-900 p-5 space-y-4 shadow-2xl">
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-full bg-amber-500/15 text-amber-500 shrink-0">
+            <AlertTriangle class="w-5 h-5" />
+          </div>
+          <div class="space-y-1.5 min-w-0">
+            <h3 class="text-sm font-bold text-slate-900 dark:text-white">
+              Data Masih Direferensikan oleh Tabel Lain (Foreign Key)
+            </h3>
+            <p class="text-xs text-slate-600 dark:text-slate-300">
+              Baris pada tabel <code class="text-amber-500">{{ tableRef.table }}</code> tidak bisa langsung dihapus karena masih digunakan oleh tabel lain.
+            </p>
+            <div class="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 font-mono text-[11px] text-rose-500 break-words">
+              {{ fkCascadeModal.message }}
+              <div v-if="fkCascadeModal.detail" class="opacity-80 mt-1">{{ fkCascadeModal.detail }}</div>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              Apakah Anda ingin <strong>menghapus sekalian seluruh data terkait</strong> di tabel anak yang mereferensikan baris ini secara otomatis?
+            </p>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            @click="fkCascadeModal = null"
+          >
+            Batal
+          </button>
+          <button
+            type="button"
+            :disabled="applyingCrud"
+            class="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
+            @click="applyPendingChanges(true)"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            Hapus Sekalian Data Terkait (Cascade)
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- CRUD SQL Preview Modal -->
     <div
       v-if="sqlPreviewModal"
@@ -1132,7 +1382,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
           <button
             type="button"
             class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
-            @click="applyPendingChanges"
+            @click="applyPendingChanges(false)"
           >
             Execute Changes
           </button>

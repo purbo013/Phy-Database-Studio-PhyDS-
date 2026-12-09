@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getActivePinia } from 'pinia';
 import { isTauriRuntime } from '@/services/platform';
 import { useActivityStore } from '@/stores/activityStore';
+import { useLogStore } from '@/stores/logStore';
 import type {
   ActiveSessionInfo,
   AlterTableSpec,
@@ -35,6 +36,7 @@ import type {
   ImportMappingTemplate,
   ImportPreviewRequest,
   ImportPreviewResponse,
+  ImportProgressSnapshot,
   IndexInfo,
   LogEntry,
   NativeToolStatus,
@@ -58,12 +60,15 @@ import type {
   SqlSnippet,
   SshTestResult,
   StructuredAppError,
+  VpnTestResult,
+  VpnToolsDetection,
   SyncExecutionRequest,
   SyncExecutionResult,
   TableRef,
   TableStructure,
   TransferPreviewRequest,
   TransferPreviewResult,
+  TransferProgressSnapshot,
   UserAccountSpec,
   WorkspaceSession,
 } from '@/types/database';
@@ -167,45 +172,94 @@ const CMD_LABELS: Record<string, string> = {
  * or transparently via the local loopback RPC bridge (`/__phyds_rpc` -> `127.0.0.1:14215`)
  * when opened inside Vite browser preview (`http://localhost:1420`).
  */
+const SILENT_LOG_CMDS = new Set([
+  'list_app_logs',
+  'clear_app_logs',
+  'append_app_log',
+  'get_import_progress',
+  'get_transfer_progress',
+]);
+
+function moduleForCmd(cmd: string): string {
+  if (cmd.includes('import')) return 'import';
+  if (cmd.includes('export')) return 'export';
+  if (cmd.includes('backup') || cmd.includes('restore')) return 'backup';
+  if (cmd.includes('compare') || cmd.includes('sync')) return 'compare';
+  if (cmd.includes('transfer')) return 'transfer';
+  if (cmd.includes('sql') || cmd.includes('query') || cmd.includes('transaction')) return 'query';
+  if (cmd.includes('connection') || cmd.includes('profile') || cmd.includes('ssh') || cmd.includes('vpn') || cmd.includes('session')) return 'connection';
+  if (cmd.includes('database') || cmd.includes('schema') || cmd.includes('table') || cmd.includes('erd') || cmd.includes('ddl') || cmd.includes('crud')) return 'schema';
+  if (cmd.includes('user') || cmd.includes('grant') || cmd.includes('privilege')) return 'users';
+  if (cmd.includes('monitor') || cmd.includes('process')) return 'monitor';
+  if (cmd.includes('workspace') || cmd.includes('settings')) return 'workspace';
+  return 'app';
+}
+
 async function callBackend<T>(
   cmd: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
   const label = CMD_LABELS[cmd];
-  const activity = getActivePinia() && label ? useActivityStore() : null;
+  const pinia = getActivePinia();
+  const activity = pinia && label ? useActivityStore() : null;
+  const logStore = pinia && !SILENT_LOG_CMDS.has(cmd) ? useLogStore() : null;
   const taskId = activity && label ? activity.startTask(label) : null;
+  const startedAt = performance.now();
+  const mod = moduleForCmd(cmd);
+  const actionTitle = label ? label.replace(/…$/, '') : cmd;
+
+  if (logStore && label) {
+    logStore.record('INFO', mod, `${actionTitle} (${cmd})…`);
+  }
 
   try {
+    let result: T;
     if (isTauriRuntime()) {
-      return await invoke<T>(cmd, args);
+      result = await invoke<T>(cmd, args);
+    } else {
+      let res: Response;
+      try {
+        res = await fetch('/__phyds_rpc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd, args }),
+        });
+      } catch (netErr) {
+        throw {
+          category: 'connection_failed',
+          message: 'PhyDS Rust desktop backend is not reachable.',
+          detail: String(netErr),
+          suggestion: 'Ensure `npm run tauri dev` is running so the Rust backend engine is active.',
+        } satisfies StructuredAppError;
+      }
+
+      const payload = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw (
+          payload ?? {
+            category: 'internal_error',
+            message: `Backend RPC failed with HTTP ${res.status}`,
+          }
+        );
+      }
+      result = payload as T;
     }
 
-    let res: Response;
-    try {
-      res = await fetch('/__phyds_rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cmd, args }),
-      });
-    } catch (netErr) {
-      throw {
-        category: 'connection_failed',
-        message: 'PhyDS Rust desktop backend is not reachable.',
-        detail: String(netErr),
-        suggestion: 'Ensure `npm run tauri dev` is running so the Rust backend engine is active.',
-      } satisfies StructuredAppError;
+    if (logStore) {
+      const elapsed = Math.round(performance.now() - startedAt);
+      if (label || elapsed >= 250) {
+        logStore.record('INFO', mod, `${actionTitle} — OK (${elapsed} ms)`);
+      }
     }
-
-    const payload = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw (
-        payload ?? {
-          category: 'internal_error',
-          message: `Backend RPC failed with HTTP ${res.status}`,
-        }
-      );
+    return result;
+  } catch (err) {
+    if (logStore) {
+      const elapsed = Math.round(performance.now() - startedAt);
+      const norm = normalizeAppError(err);
+      const detailSuffix = norm.detail ? ` | ${norm.detail}` : '';
+      logStore.record('ERROR', mod, `${actionTitle} (${cmd}) FAILED (${elapsed} ms): ${norm.message}${detailSuffix}`);
     }
-    return payload as T;
+    throw err;
   } finally {
     if (activity && taskId) {
       activity.endTask(taskId);
@@ -245,6 +299,9 @@ export const backendApi = {
 
   testSshConfig: (input: ConnectionInput) =>
     callBackend<SshTestResult>('test_ssh_config', { input }),
+  detectVpnTools: () => callBackend<VpnToolsDetection>('detect_vpn_tools'),
+  testVpnConfig: (input: ConnectionInput) =>
+    callBackend<VpnTestResult>('test_vpn_config', { input }),
   testConnectionConfig: (input: ConnectionInput) =>
     callBackend<ServerInfo>('test_connection_config', { input }),
   connectProfile: (profileId: string) =>
@@ -415,6 +472,10 @@ export const backendApi = {
     callBackend<ImportPreviewResponse>('preview_data_import', { source }),
   executeDataImport: (sessionId: string, request: ImportExecuteRequest) =>
     callBackend<ImportExecutionReport>('execute_data_import', { sessionId, request }),
+  cancelDataImport: (jobId: string) =>
+    callBackend<boolean>('cancel_data_import', { jobId }),
+  getImportProgress: (jobId: string) =>
+    callBackend<ImportProgressSnapshot | null>('get_import_progress', { jobId }),
   listImportTemplates: () =>
     callBackend<ImportMappingTemplate[]>('list_import_templates'),
   saveImportTemplate: (name: string, mappings: ImportColumnMapping[]) =>
@@ -451,6 +512,8 @@ export const backendApi = {
     callBackend<DataTransferResult>('execute_data_transfer', { request }),
   cancelDataTransfer: (jobId: string) =>
     callBackend<boolean>('cancel_data_transfer', { jobId }),
+  getTransferProgress: (jobId: string) =>
+    callBackend<TransferProgressSnapshot | null>('get_transfer_progress', { jobId }),
   listWorkspaceSessions: () =>
     callBackend<WorkspaceSession[]>('list_workspace_sessions'),
   saveWorkspaceSession: (name: string, stateJson: string) =>

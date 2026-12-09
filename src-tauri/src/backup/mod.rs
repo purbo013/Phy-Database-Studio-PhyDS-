@@ -543,6 +543,10 @@ pub async fn run_restore(
             true,
             true,
             false,
+            false,
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
         )
         .await;
 

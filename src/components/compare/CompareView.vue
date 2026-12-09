@@ -93,10 +93,19 @@ const syncModalOpen = ref(false);
 const syncUseTx = ref(true);
 const syncApproved = ref(false);
 const syncExecLogs = ref<{ side: 'A' | 'B'; index: number; success: boolean; message: string }[]>([]);
+const mismatchWarningOpen = ref(false);
 
 // Saved Compare Profiles
 const profiles = ref<CompareProfile[]>([]);
 const profileNameDraft = ref('');
+
+const sourceSession = computed(() =>
+  connStore.sessions.find((s) => s.sessionId === sourceSessionId.value),
+);
+
+const targetSession = computed(() =>
+  connStore.sessions.find((s) => s.sessionId === targetSessionId.value),
+);
 
 const sourceDatabases = computed(() => {
   if (!sourceSessionId.value) return [];
@@ -108,6 +117,20 @@ const targetDatabases = computed(() => {
   return connStore.explorerCache[targetSessionId.value]?.databases ?? [];
 });
 
+const sourceSchemas = computed(() => {
+  if (!sourceSessionId.value || !sourceDatabase.value) return [];
+  if (!sourceSession.value?.capabilities.supportsSchemas) return [];
+  const list = connStore.explorerCache[sourceSessionId.value]?.schemasByDb[sourceDatabase.value] ?? [];
+  return list.filter((s) => s.name !== 'pg_catalog' && s.name !== 'information_schema');
+});
+
+const targetSchemas = computed(() => {
+  if (!targetSessionId.value || !targetDatabase.value) return [];
+  if (!targetSession.value?.capabilities.supportsSchemas) return [];
+  const list = connStore.explorerCache[targetSessionId.value]?.schemasByDb[targetDatabase.value] ?? [];
+  return list.filter((s) => s.name !== 'pg_catalog' && s.name !== 'information_schema');
+});
+
 const sourceTables = computed(() => {
   if (!sourceSessionId.value) return [];
   return connStore.getKnownIdentifiers(sourceSessionId.value).tables;
@@ -117,6 +140,41 @@ const targetTables = computed(() => {
   if (!targetSessionId.value) return [];
   return connStore.getKnownIdentifiers(targetSessionId.value).tables;
 });
+
+const compareMismatchWarnings = computed<string[]>(() => {
+  const warnings: string[] = [];
+  if (
+    sourceDatabase.value &&
+    targetDatabase.value &&
+    sourceDatabase.value !== targetDatabase.value
+  ) {
+    warnings.push(
+      `Database berbeda: Source "${sourceDatabase.value}" vs Target "${targetDatabase.value}".`,
+    );
+  }
+  if (
+    mode.value === 'data' &&
+    sourceTable.value.trim() &&
+    targetTable.value.trim() &&
+    sourceTable.value.trim() !== targetTable.value.trim()
+  ) {
+    warnings.push(
+      `Table berbeda: Source "${sourceTable.value.trim()}" vs Target "${targetTable.value.trim()}".`,
+    );
+  }
+  return warnings;
+});
+
+function pickPreferredSchema(
+  schemas: { name: string }[],
+  engine?: string,
+  supportsSchemas?: boolean,
+): string {
+  if (!supportsSchemas) return '';
+  if (engine === 'mssql' && schemas.some((s) => s.name === 'dbo')) return 'dbo';
+  if (schemas.some((s) => s.name === 'public')) return 'public';
+  return schemas[0]?.name ?? '';
+}
 
 onMounted(async () => {
   const s1 = connStore.activeSessionId ?? connStore.sessions[0]?.sessionId ?? '';
@@ -142,14 +200,58 @@ onMounted(async () => {
 });
 
 watch([sourceSessionId, sourceDatabase], async ([sid, db]) => {
-  if (sid && db) {
-    await connStore.loadObjects(sid, db, sourceSchema.value || db);
+  if (!sid || !db) return;
+  const sess = connStore.sessions.find((s) => s.sessionId === sid);
+  if (sess?.capabilities.supportsSchemas) {
+    await connStore.loadSchemas(sid, db);
+    const available = sourceSchemas.value;
+    if (sourceSchema.value && !available.some((s) => s.name === sourceSchema.value)) {
+      sourceSchema.value = '';
+    }
+    if (!sourceSchema.value && available.length > 0) {
+      sourceSchema.value = pickPreferredSchema(
+        available,
+        sess.server.engine,
+        sess.capabilities.supportsSchemas,
+      );
+    }
+  } else {
+    sourceSchema.value = '';
+  }
+  await connStore.loadObjects(sid, db, sourceSchema.value || db);
+});
+
+watch(sourceSchema, async (sch) => {
+  if (sourceSessionId.value && sourceDatabase.value) {
+    await connStore.loadObjects(sourceSessionId.value, sourceDatabase.value, sch || sourceDatabase.value);
   }
 });
 
 watch([targetSessionId, targetDatabase], async ([sid, db]) => {
-  if (sid && db) {
-    await connStore.loadObjects(sid, db, targetSchema.value || db);
+  if (!sid || !db) return;
+  const sess = connStore.sessions.find((s) => s.sessionId === sid);
+  if (sess?.capabilities.supportsSchemas) {
+    await connStore.loadSchemas(sid, db);
+    const available = targetSchemas.value;
+    if (targetSchema.value && !available.some((s) => s.name === targetSchema.value)) {
+      targetSchema.value = '';
+    }
+    if (!targetSchema.value && available.length > 0) {
+      targetSchema.value = pickPreferredSchema(
+        available,
+        sess.server.engine,
+        sess.capabilities.supportsSchemas,
+      );
+    }
+  } else {
+    targetSchema.value = '';
+  }
+  await connStore.loadObjects(sid, db, targetSchema.value || db);
+});
+
+watch(targetSchema, async (sch) => {
+  if (targetSessionId.value && targetDatabase.value) {
+    await connStore.loadObjects(targetSessionId.value, targetDatabase.value, sch || targetDatabase.value);
   }
 });
 
@@ -175,7 +277,26 @@ async function runComparison() {
     toasts.push({ kind: 'warning', title: 'Connect at least one database session first' });
     return;
   }
+  if (mode.value === 'data' && (!sourceTable.value.trim() || !targetTable.value.trim())) {
+    toasts.push({
+      kind: 'warning',
+      title: 'Select both Source Table and Target Table for Data Compare',
+    });
+    return;
+  }
+  if (compareMismatchWarnings.value.length > 0) {
+    mismatchWarningOpen.value = true;
+    return;
+  }
+  await executeComparison();
+}
 
+async function confirmAndExecuteComparison() {
+  mismatchWarningOpen.value = false;
+  await executeComparison();
+}
+
+async function executeComparison() {
   comparing.value = true;
   syncExecLogs.value = [];
   try {
@@ -203,13 +324,6 @@ async function runComparison() {
       selectedSchemaItem.value =
         res.items.find((i) => i.status !== 'same') ?? res.items[0] ?? null;
     } else {
-      if (!sourceTable.value.trim() || !targetTable.value.trim()) {
-        toasts.push({
-          kind: 'warning',
-          title: 'Select both Source Table and Target Table for Data Compare',
-        });
-        return;
-      }
       const res = await backendApi.runDataCompare({
         sourceSessionId: sourceSessionId.value,
         sourceTable: {
@@ -746,7 +860,10 @@ function statusBadgeClass(st: CompareStatus): string {
     <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-surface-900/50 space-y-2.5">
       <div class="grid grid-cols-11 gap-3 items-center">
         <!-- SOURCE -->
-        <div class="col-span-5 p-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 grid grid-cols-3 gap-2">
+        <div
+          class="col-span-5 p-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 grid gap-2"
+          :class="mode === 'data' ? 'grid-cols-2' : 'grid-cols-3'"
+        >
           <div>
             <label class="block text-[10px] font-bold uppercase text-emerald-500 mb-0.5">Source Connection</label>
             <select
@@ -767,6 +884,22 @@ function statusBadgeClass(st: CompareStatus): string {
               <option v-for="d in sourceDatabases" :key="d.name" :value="d.name">{{ d.name }}</option>
             </select>
           </div>
+          <div>
+            <label class="block text-[10px] font-bold uppercase text-emerald-500 mb-0.5">Schema</label>
+            <select
+              v-model="sourceSchema"
+              :disabled="!sourceSession?.capabilities.supportsSchemas"
+              class="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2 py-1 font-mono disabled:opacity-60"
+            >
+              <option v-if="!sourceSession?.capabilities.supportsSchemas" value="">(N/A)</option>
+              <template v-else>
+                <option value="">All / Default</option>
+                <option v-for="sch in sourceSchemas" :key="sch.name" :value="sch.name">
+                  {{ sch.name }}
+                </option>
+              </template>
+            </select>
+          </div>
           <div v-if="mode === 'data'">
             <label class="block text-[10px] font-bold uppercase text-emerald-500 mb-0.5">Source Table</label>
             <datalist id="cmp-src-tables">
@@ -779,15 +912,6 @@ function statusBadgeClass(st: CompareStatus): string {
               placeholder="table_name"
               class="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2 py-1 font-mono"
               @change="targetTable = targetTable || sourceTable"
-            />
-          </div>
-          <div v-else>
-            <label class="block text-[10px] font-bold uppercase text-emerald-500 mb-0.5">Schema (Optional)</label>
-            <input
-              v-model="sourceSchema"
-              type="text"
-              placeholder="public"
-              class="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2 py-1 font-mono"
             />
           </div>
         </div>
@@ -805,7 +929,10 @@ function statusBadgeClass(st: CompareStatus): string {
         </div>
 
         <!-- TARGET -->
-        <div class="col-span-5 p-2.5 rounded-xl border border-sky-500/30 bg-sky-500/5 grid grid-cols-3 gap-2">
+        <div
+          class="col-span-5 p-2.5 rounded-xl border border-sky-500/30 bg-sky-500/5 grid gap-2"
+          :class="mode === 'data' ? 'grid-cols-2' : 'grid-cols-3'"
+        >
           <div>
             <label class="block text-[10px] font-bold uppercase text-sky-500 mb-0.5">Target Connection</label>
             <select
@@ -826,6 +953,22 @@ function statusBadgeClass(st: CompareStatus): string {
               <option v-for="d in targetDatabases" :key="d.name" :value="d.name">{{ d.name }}</option>
             </select>
           </div>
+          <div>
+            <label class="block text-[10px] font-bold uppercase text-sky-500 mb-0.5">Schema</label>
+            <select
+              v-model="targetSchema"
+              :disabled="!targetSession?.capabilities.supportsSchemas"
+              class="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2 py-1 font-mono disabled:opacity-60"
+            >
+              <option v-if="!targetSession?.capabilities.supportsSchemas" value="">(N/A)</option>
+              <template v-else>
+                <option value="">All / Default</option>
+                <option v-for="sch in targetSchemas" :key="sch.name" :value="sch.name">
+                  {{ sch.name }}
+                </option>
+              </template>
+            </select>
+          </div>
           <div v-if="mode === 'data'">
             <label class="block text-[10px] font-bold uppercase text-sky-500 mb-0.5">Target Table</label>
             <datalist id="cmp-tgt-tables">
@@ -839,16 +982,17 @@ function statusBadgeClass(st: CompareStatus): string {
               class="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2 py-1 font-mono"
             />
           </div>
-          <div v-else>
-            <label class="block text-[10px] font-bold uppercase text-sky-500 mb-0.5">Schema (Optional)</label>
-            <input
-              v-model="targetSchema"
-              type="text"
-              placeholder="public"
-              class="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-900 px-2 py-1 font-mono"
-            />
-          </div>
         </div>
+      </div>
+
+      <!-- Mismatch Warning Banner -->
+      <div
+        v-if="compareMismatchWarnings.length > 0"
+        class="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 flex items-center gap-2 text-[11px]"
+      >
+        <AlertTriangle class="w-3.5 h-3.5 shrink-0 text-amber-500" />
+        <span class="font-semibold">Perhatian:</span>
+        <span>{{ compareMismatchWarnings.join(' ') }}</span>
       </div>
 
       <!-- Mode-specific Rules Row -->
@@ -1377,6 +1521,19 @@ function statusBadgeClass(st: CompareStatus): string {
         </div>
 
         <div
+          v-if="compareMismatchWarnings.length > 0"
+          class="p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 flex items-start gap-2 font-semibold"
+        >
+          <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+          <div>
+            <div>Perhatian: Database atau Table antara Source dan Target berbeda:</div>
+            <ul class="list-disc pl-4 font-normal mt-0.5">
+              <li v-for="(w, wi) in compareMismatchWarnings" :key="wi">{{ w }}</li>
+            </ul>
+          </div>
+        </div>
+
+        <div
           v-if="syncHasDestructive"
           class="p-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 flex items-center gap-2 font-semibold"
         >
@@ -1442,6 +1599,48 @@ function statusBadgeClass(st: CompareStatus): string {
               {{ syncing ? 'Executing…' : 'Execute All Changes' }}
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mismatch Confirmation Warning Modal before running compare -->
+    <div
+      v-if="mismatchWarningOpen"
+      class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div class="w-full max-w-md rounded-2xl border border-amber-500/40 bg-white dark:bg-surface-900 shadow-2xl p-5 space-y-4">
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-full bg-amber-500/15 text-amber-500 shrink-0">
+            <AlertTriangle class="w-5 h-5" />
+          </div>
+          <div class="space-y-1">
+            <h3 class="font-bold text-sm text-slate-900 dark:text-white">
+              Konfirmasi Compare Berbeda
+            </h3>
+            <p class="text-slate-600 dark:text-slate-300 text-xs">
+              Source dan Target yang akan di-compare memiliki nama Database atau Table yang berbeda:
+            </p>
+            <ul class="list-disc pl-4 text-xs text-amber-600 dark:text-amber-300 space-y-0.5 pt-1">
+              <li v-for="(w, wi) in compareMismatchWarnings" :key="wi">{{ w }}</li>
+            </ul>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            @click="mismatchWarningOpen = false"
+          >
+            Batal
+          </button>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold inline-flex items-center gap-1.5"
+            @click="confirmAndExecuteComparison"
+          >
+            <Play class="w-3.5 h-3.5" />
+            Tetap Jalankan Compare
+          </button>
         </div>
       </div>
     </div>

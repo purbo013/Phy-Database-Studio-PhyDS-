@@ -3,10 +3,12 @@ import { computed } from 'vue';
 import { Clock, Database, Loader2, Lock, Shield, Terminal } from 'lucide-vue-next';
 import { useActivityStore } from '@/stores/activityStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { useLogStore } from '@/stores/logStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 
 const activityStore = useActivityStore();
 const connStore = useConnectionStore();
+const logStore = useLogStore();
 const workspaceStore = useWorkspaceStore();
 
 const lastExecSummary = computed(() => {
@@ -81,6 +83,25 @@ const lastExecSummary = computed(() => {
         <Lock class="w-3 h-3" />
         Read-Only
       </span>
+      <button
+        type="button"
+        title="Open Activity & Error Logs"
+        class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 transition"
+        :class="logStore.drawerOpen ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 font-semibold' : ''"
+        @click="logStore.toggleDrawer"
+      >
+        <Terminal class="w-3 h-3" />
+        <span>Logs</span>
+        <span
+          v-if="logStore.unreadErrors > 0"
+          class="px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold leading-tight"
+        >
+          {{ logStore.unreadErrors }}
+        </span>
+        <span v-else-if="logStore.entries.length > 0" class="text-[10px] opacity-70">
+          ({{ logStore.entries.length }})
+        </span>
+      </button>
     </div>
   </footer>
 </template>

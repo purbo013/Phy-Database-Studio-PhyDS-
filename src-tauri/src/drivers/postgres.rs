@@ -205,8 +205,19 @@ impl DatabaseDriver for PostgresDriver {
             read_only: config.profile.read_only,
         };
 
+        let base_opts = Self::build_connect_options(config, self.is_cockroach)?;
+        let default_db = info
+            .active_database
+            .clone()
+            .unwrap_or_else(|| if self.is_cockroach { "defaultdb".into() } else { "postgres".into() });
+        let connect_timeout_secs = config.profile.connect_timeout_secs.max(5) as u64;
+
         Ok(Box::new(PostgresSession {
             pool,
+            base_opts,
+            default_db,
+            connect_timeout_secs,
+            db_pools: Arc::new(Mutex::new(HashMap::new())),
             server_info: info,
             is_cockroach: self.is_cockroach,
             tx_conn: Arc::new(Mutex::new(None)),
@@ -217,6 +228,10 @@ impl DatabaseDriver for PostgresDriver {
 
 pub struct PostgresSession {
     pool: PgPool,
+    base_opts: PgConnectOptions,
+    default_db: String,
+    connect_timeout_secs: u64,
+    db_pools: Arc<Mutex<HashMap<String, PgPool>>>,
     server_info: ServerInfo,
     is_cockroach: bool,
     tx_conn: Arc<Mutex<Option<PoolConnection<Postgres>>>>,
@@ -224,8 +239,41 @@ pub struct PostgresSession {
 }
 
 impl PostgresSession {
+    async fn pool_for_db(&self, database: Option<&str>) -> AppResult<PgPool> {
+        let Some(target) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self.pool.clone());
+        };
+        if target == self.default_db {
+            return Ok(self.pool.clone());
+        }
+        {
+            let guard = self.db_pools.lock().await;
+            if let Some(existing) = guard.get(target) {
+                return Ok(existing.clone());
+            }
+        }
+        let label = if self.is_cockroach {
+            "CockroachDB"
+        } else {
+            "PostgreSQL"
+        };
+        let opts = self.base_opts.clone().database(target);
+        let new_pool = PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(self.connect_timeout_secs))
+            .connect_with(opts)
+            .await
+            .map_err(|e| AppError::from_sqlx(e, label))?;
+        let mut guard = self.db_pools.lock().await;
+        let entry = guard
+            .entry(target.to_string())
+            .or_insert_with(|| new_pool.clone());
+        Ok(entry.clone())
+    }
+
     async fn run_single_statement(
         &self,
+        pool: &PgPool,
         idx: usize,
         effective_sql: &str,
         select_mode: bool,
@@ -271,8 +319,7 @@ impl PostgresSession {
             }
         } else {
             drop(tx_guard);
-            let mut conn = self
-                .pool
+            let mut conn = pool
                 .acquire()
                 .await
                 .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
@@ -487,18 +534,19 @@ impl DriverSession for PostgresSession {
         let active_db = database
             .map(|s| s.to_string())
             .or_else(|| self.server_info.active_database.clone());
+        let pool = self.pool_for_db(active_db.as_deref()).await?;
 
         let rows = sqlx::query(
             r#"
-            SELECT schema_name
-            FROM information_schema.schemata
-            WHERE schema_name NOT IN ('information_schema', 'pg_toast', 'crdb_internal', 'pg_extension')
-              AND schema_name NOT LIKE 'pg_temp_%'
-              AND schema_name NOT LIKE 'pg_toast_temp_%'
-            ORDER BY CASE WHEN schema_name = 'public' THEN 0 ELSE 1 END, schema_name ASC
+            SELECT nspname AS schema_name
+            FROM pg_catalog.pg_namespace
+            WHERE nspname NOT IN ('information_schema', 'pg_toast', 'crdb_internal', 'pg_extension')
+              AND nspname NOT LIKE 'pg_temp_%'
+              AND nspname NOT LIKE 'pg_toast_temp_%'
+            ORDER BY CASE WHEN nspname = 'public' THEN 0 WHEN nspname = 'pg_catalog' THEN 2 ELSE 1 END, nspname ASC
             "#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -520,6 +568,7 @@ impl DriverSession for PostgresSession {
         let db_name = database
             .map(|s| s.to_string())
             .or_else(|| self.server_info.active_database.clone());
+        let pool = self.pool_for_db(db_name.as_deref()).await?;
         let mut objs = SchemaObjects::default();
 
         let rel_sql = if self.is_cockroach {
@@ -553,7 +602,7 @@ impl DriverSession for PostgresSession {
         };
         let rel_rows = sqlx::query(rel_sql)
         .bind(&ns)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -610,7 +659,7 @@ impl DriverSession for PostgresSession {
             "#,
         )
         .bind(&ns)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         {
             for r in proc_rows {
@@ -649,7 +698,7 @@ impl DriverSession for PostgresSession {
             "#,
         )
         .bind(&ns)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         {
             for r in trig_rows {
@@ -670,6 +719,7 @@ impl DriverSession for PostgresSession {
 
     async fn get_table_structure(&self, table: &TableRef) -> AppResult<TableStructure> {
         let ns = Self::resolve_schema(table.schema.as_deref());
+        let pool = self.pool_for_db(table.database.as_deref()).await?;
 
         let pk_rows = sqlx::query(
             r#"
@@ -684,7 +734,7 @@ impl DriverSession for PostgresSession {
         )
         .bind(&ns)
         .bind(&table.table)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -712,7 +762,7 @@ impl DriverSession for PostgresSession {
         )
         .bind(&ns)
         .bind(&table.table)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -775,6 +825,7 @@ impl DriverSession for PostgresSession {
 
     async fn get_table_indexes(&self, table: &TableRef) -> AppResult<Vec<IndexInfo>> {
         let ns = Self::resolve_schema(table.schema.as_deref());
+        let pool = self.pool_for_db(table.database.as_deref()).await?;
         let rows = sqlx::query(
             r#"
             SELECT
@@ -796,7 +847,7 @@ impl DriverSession for PostgresSession {
         )
         .bind(&ns)
         .bind(&table.table)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -814,6 +865,7 @@ impl DriverSession for PostgresSession {
 
     async fn get_table_constraints(&self, table: &TableRef) -> AppResult<Vec<ConstraintInfo>> {
         let ns = Self::resolve_schema(table.schema.as_deref());
+        let pool = self.pool_for_db(table.database.as_deref()).await?;
         let rows = sqlx::query(
             r#"
             SELECT
@@ -838,7 +890,7 @@ impl DriverSession for PostgresSession {
         )
         .bind(&ns)
         .bind(&table.table)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -855,6 +907,7 @@ impl DriverSession for PostgresSession {
 
     async fn get_table_relations(&self, table: &TableRef) -> AppResult<Vec<ForeignKeyRelation>> {
         let ns = Self::resolve_schema(table.schema.as_deref());
+        let pool = self.pool_for_db(table.database.as_deref()).await?;
         let rows = sqlx::query(
             r#"
             SELECT
@@ -883,7 +936,7 @@ impl DriverSession for PostgresSession {
         )
         .bind(&ns)
         .bind(&table.table)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await
         .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
 
@@ -967,12 +1020,13 @@ impl DriverSession for PostgresSession {
             (total as u64, rows)
         } else {
             drop(tx_guard);
+            let pool = self.pool_for_db(req.table.database.as_deref()).await?;
             let total: i64 = sqlx::query_scalar(&count_sql)
-                .fetch_one(&self.pool)
+                .fetch_one(&pool)
                 .await
                 .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
             let rows = sqlx::query(&data_sql)
-                .fetch_all(&self.pool)
+                .fetch_all(&pool)
                 .await
                 .map_err(|e| AppError::from_sqlx(e, "PostgreSQL"))?;
             (total as u64, rows)
@@ -1016,6 +1070,7 @@ impl DriverSession for PostgresSession {
         opts: &QueryOptions,
         cancel: CancellationToken,
     ) -> AppResult<Vec<StatementResult>> {
+        let pool = self.pool_for_db(opts.database.as_deref()).await?;
         let statements = split_sql_statements(sql);
         let timeout_dur = Duration::from_secs(opts.timeout_secs.unwrap_or(30).max(1) as u64);
         let mut results = Vec::with_capacity(statements.len());
@@ -1040,7 +1095,7 @@ impl DriverSession for PostgresSession {
                     let _ = self.cancel_running_query().await;
                     return Err(AppError::new(ErrorCategory::QueryCancelled, "Query cancelled by user.").with_engine("PostgreSQL"));
                 }
-                timed = tokio::time::timeout(timeout_dur, self.run_single_statement(idx, &effective_sql, select_mode, opts.limit, stmt_start)) => {
+                timed = tokio::time::timeout(timeout_dur, self.run_single_statement(&pool, idx, &effective_sql, select_mode, opts.limit, stmt_start)) => {
                     match timed {
                         Ok(inner) => inner?,
                         Err(_) => {
@@ -1179,6 +1234,13 @@ impl DriverSession for PostgresSession {
 
     async fn disconnect(&self) -> AppResult<()> {
         let _ = self.rollback_transaction().await;
+        let extra_pools: Vec<PgPool> = {
+            let mut guard = self.db_pools.lock().await;
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        for p in extra_pools {
+            p.close().await;
+        }
         self.pool.close().await;
         Ok(())
     }

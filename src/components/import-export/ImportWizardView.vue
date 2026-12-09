@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowRight,
   Bookmark,
   CheckCircle2,
   ClipboardPaste,
+  Clock,
   FileSpreadsheet,
   FolderOpen,
   Info,
@@ -13,6 +14,8 @@ import {
   Play,
   Save,
   ShieldCheck,
+  Square,
+  Terminal,
   Trash2,
   Upload,
 } from 'lucide-vue-next';
@@ -21,6 +24,7 @@ import { backendApi, normalizeAppError } from '@/services/api';
 import { pickUploadFileDialog } from '@/services/platform';
 import { useActivityStore } from '@/stores/activityStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { useLogStore } from '@/stores/logStore';
 import { useToastStore } from '@/stores/toastStore';
 import type {
   ImportColumnMapping,
@@ -28,6 +32,7 @@ import type {
   ImportMappingTemplate,
   ImportPreviewRequest,
   ImportPreviewResponse,
+  ImportProgressSnapshot,
   WorkspaceTab,
 } from '@/types/database';
 
@@ -35,6 +40,7 @@ const props = defineProps<{ tab: WorkspaceTab }>();
 
 const activityStore = useActivityStore();
 const connStore = useConnectionStore();
+const logStore = useLogStore();
 const toasts = useToastStore();
 
 const session = computed(() =>
@@ -70,6 +76,7 @@ const batchSize = ref(250);
 const errorPolicy = ref<'abort' | 'skip_log'>('skip_log');
 const disableFkChecks = ref(true);
 const tolerantMode = ref(true);
+const replaceExistingTables = ref(false);
 
 const mappings = ref<ImportColumnMapping[]>([]);
 const templates = ref<ImportMappingTemplate[]>([]);
@@ -240,6 +247,7 @@ async function refreshSqlPreview() {
       previewOnly: true,
       disableFkChecks: disableFkChecks.value,
       tolerantMode: tolerantMode.value,
+      replaceExistingTables: replaceExistingTables.value,
     });
     sqlPreviewStatements.value = dryRun.generatedSqlPreview;
   } catch (e) {
@@ -253,6 +261,66 @@ watch([strategy, createTableIfNew, conflictKeyInput], () => {
   if (step.value === 3) refreshSqlPreview();
 });
 
+const progressSnap = ref<ImportProgressSnapshot | null>(null);
+const currentJobId = ref<string | null>(null);
+const cancelling = ref(false);
+let progressPollTimer: number | null = null;
+
+async function cancelImportNow() {
+  if (!currentJobId.value || cancelling.value) return;
+  cancelling.value = true;
+  try {
+    await backendApi.cancelDataImport(currentJobId.value);
+    toasts.push({ kind: 'warning', title: 'Menghentikan proses impor…' });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  }
+}
+
+function stopProgressPolling() {
+  if (progressPollTimer !== null) {
+    window.clearInterval(progressPollTimer);
+    progressPollTimer = null;
+  }
+}
+
+onBeforeUnmount(stopProgressPolling);
+
+const progressPercent = computed(() => {
+  const snap = progressSnap.value;
+  if (!snap || snap.totalItems === 0) return 0;
+  return Math.min(100, Math.round((snap.processedItems / snap.totalItems) * 100));
+});
+
+const completedTablesCount = computed(() => {
+  const snap = progressSnap.value;
+  if (!snap) return 0;
+  return snap.tables.filter((t) => t.status === 'done' || t.status === 'error').length;
+});
+
+function phaseLabel(phase?: string): string {
+  switch (phase) {
+    case 'parsing':
+      return 'Membaca & Memecah File SQL…';
+    case 'preparing':
+      return 'Menyiapkan Sesi Database…';
+    case 'importing':
+      return 'Mengimpor Data per Tabel…';
+    case 'auditing':
+      return 'Audit Referensi Foreign Key…';
+    case 'restoring':
+      return 'Mengembalikan Pengaturan Sesi…';
+    case 'done':
+      return 'Selesai';
+    case 'cancelled':
+      return 'Dihentikan oleh Pengguna';
+    case 'error':
+      return 'Dihentikan Karena Error';
+    default:
+      return 'Memproses…';
+  }
+}
+
 async function runImportNow() {
   if (!session.value) return;
   if (strategy.value === 'truncate_insert' && !confirmTruncate.value) {
@@ -263,8 +331,33 @@ async function runImportNow() {
     return;
   }
 
+  const jobId = crypto.randomUUID();
+  currentJobId.value = jobId;
+  cancelling.value = false;
   executing.value = true;
   report.value = null;
+  progressSnap.value = {
+    jobId,
+    phase: 'parsing',
+    currentTable: null,
+    totalItems: 0,
+    processedItems: 0,
+    executedItems: 0,
+    skippedItems: 0,
+    failedItems: 0,
+    tables: [],
+    finished: false,
+  };
+  stopProgressPolling();
+  progressPollTimer = window.setInterval(async () => {
+    try {
+      const snap = await backendApi.getImportProgress(jobId);
+      if (snap) progressSnap.value = snap;
+    } catch {
+      // ignore transient polling error
+    }
+  }, 500);
+
   try {
     const res = await backendApi.executeDataImport(session.value.sessionId, {
       source: { ...source, delimiter: source.delimiter || null },
@@ -283,6 +376,8 @@ async function runImportNow() {
       previewOnly: false,
       disableFkChecks: disableFkChecks.value,
       tolerantMode: tolerantMode.value,
+      replaceExistingTables: replaceExistingTables.value,
+      jobId,
     });
     report.value = res;
     await connStore.loadObjects(
@@ -303,7 +398,10 @@ async function runImportNow() {
     const err = normalizeAppError(e);
     toasts.push({ kind: 'error', title: err.message, detail: err.detail });
   } finally {
+    stopProgressPolling();
     executing.value = false;
+    cancelling.value = false;
+    currentJobId.value = null;
   }
 }
 
@@ -362,19 +460,153 @@ function noticeCategoryLabel(category: string): string {
     <IndeterminateBar :active="parsing || executing" />
 
     <div class="flex-1 min-h-0 overflow-auto p-5 relative">
-      <!-- Visible Loading Overlay -->
+      <!-- Visible Loading & Per-Table Progress Overlay -->
       <div
         v-if="parsing || executing"
-        class="absolute inset-0 z-20 bg-white/75 dark:bg-surface-950/75 backdrop-blur-xs flex items-center justify-center"
+        class="absolute inset-0 z-20 bg-white/80 dark:bg-surface-950/85 backdrop-blur-xs flex items-center justify-center p-4"
       >
-        <div class="px-4 py-3 rounded-xl border border-blue-500/30 bg-white dark:bg-surface-900 shadow-lg flex items-center gap-3">
+        <!-- Simple Parsing Spinner -->
+        <div
+          v-if="!executing"
+          class="px-4 py-3 rounded-xl border border-blue-500/30 bg-white dark:bg-surface-900 shadow-lg flex items-center gap-3"
+        >
           <Loader2 class="w-5 h-5 animate-spin text-blue-500" />
           <div>
-            <div class="font-semibold">
-              {{ executing ? `Importing rows into '${targetTable}'…` : 'Parsing & analyzing source dataset…' }}
-            </div>
+            <div class="font-semibold">Parsing &amp; analyzing source dataset…</div>
             <div v-if="activityStore.primaryElapsedLabel" class="font-mono text-[11px] text-blue-500">
               Elapsed: {{ activityStore.primaryElapsedLabel }}
+            </div>
+          </div>
+        </div>
+
+        <!-- Detailed Per-Stage & Per-Table Progress Card -->
+        <div
+          v-else
+          class="w-full max-w-xl rounded-2xl border border-blue-500/30 bg-white dark:bg-surface-900 shadow-2xl p-5 space-y-4"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <Loader2 class="w-5 h-5 animate-spin text-blue-500 shrink-0" />
+              <div class="min-w-0">
+                <div class="font-bold text-sm text-slate-900 dark:text-white truncate">
+                  {{ phaseLabel(progressSnap?.phase) }}
+                </div>
+                <div class="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2 flex-wrap">
+                  <span v-if="progressSnap?.currentTable">
+                    Aktif: <code class="text-blue-500 font-semibold">{{ progressSnap.currentTable }}</code>
+                  </span>
+                  <span v-if="activityStore.primaryElapsedLabel" class="font-mono">
+                    · Elapsed: {{ activityStore.primaryElapsedLabel }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 text-[11px]"
+                @click="logStore.openDrawer()"
+              >
+                <Terminal class="w-3.5 h-3.5 text-blue-500" />
+                Lihat Logs
+              </button>
+              <button
+                type="button"
+                :disabled="cancelling || !currentJobId"
+                class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1 text-[11px]"
+                @click="cancelImportNow"
+              >
+                <Square class="w-3 h-3 fill-current" />
+                {{ cancelling ? 'Stopping…' : 'Stop' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Overall Progress Bar -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-[11px]">
+              <span class="font-semibold text-slate-700 dark:text-slate-200">
+                Total Progress: {{ progressPercent }}%
+                <span v-if="progressSnap && progressSnap.totalItems > 0" class="font-mono text-slate-400 font-normal">
+                  ({{ progressSnap.processedItems.toLocaleString() }} / {{ progressSnap.totalItems.toLocaleString() }})
+                </span>
+              </span>
+              <span v-if="progressSnap && progressSnap.tables.length > 0" class="font-mono text-slate-400">
+                Tabel: {{ completedTablesCount }} / {{ progressSnap.tables.length }} selesai
+              </span>
+            </div>
+            <div class="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div
+                class="h-full bg-blue-500 transition-all duration-300"
+                :style="{ width: `${progressPercent}%` }"
+              />
+            </div>
+            <div v-if="progressSnap && progressSnap.totalItems > 0" class="flex items-center gap-3 text-[11px] font-mono">
+              <span class="text-emerald-500">OK: {{ progressSnap.executedItems.toLocaleString() }}</span>
+              <span v-if="progressSnap.skippedItems > 0" class="text-amber-500">
+                Skip: {{ progressSnap.skippedItems.toLocaleString() }}
+              </span>
+              <span v-if="progressSnap.failedItems > 0" class="text-rose-500">
+                Error: {{ progressSnap.failedItems.toLocaleString() }}
+              </span>
+            </div>
+          </div>
+
+          <!-- Per-Table Checklist -->
+          <div
+            v-if="progressSnap && progressSnap.tables.length > 0"
+            class="rounded-xl border border-slate-200 dark:border-slate-800 max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70"
+          >
+            <div
+              v-for="(tbl, idx) in progressSnap.tables"
+              :key="tbl.name"
+              class="px-3 py-2 flex items-center justify-between gap-3 text-xs transition"
+              :class="
+                tbl.status === 'running'
+                  ? 'bg-blue-500/10 text-blue-700 dark:text-blue-300 font-semibold'
+                  : tbl.status === 'done'
+                    ? 'text-slate-600 dark:text-slate-300'
+                    : tbl.status === 'error'
+                      ? 'bg-rose-500/5 text-rose-600 dark:text-rose-300'
+                      : 'text-slate-400'
+              "
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <CheckCircle2 v-if="tbl.status === 'done'" class="w-4 h-4 text-emerald-500 shrink-0" />
+                <Loader2 v-else-if="tbl.status === 'running'" class="w-4 h-4 animate-spin text-blue-500 shrink-0" />
+                <AlertTriangle v-else-if="tbl.status === 'error'" class="w-4 h-4 text-rose-500 shrink-0" />
+                <Clock v-else class="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ idx + 1 }}.</span>
+                <span class="font-mono truncate">{{ tbl.name }}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0 font-mono text-[11px]">
+                <span>
+                  {{ (tbl.executedStatements + tbl.skippedStatements + tbl.failedStatements).toLocaleString() }}
+                  / {{ tbl.totalStatements.toLocaleString() }}
+                </span>
+                <span
+                  class="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold"
+                  :class="
+                    tbl.status === 'done'
+                      ? 'bg-emerald-500/15 text-emerald-500'
+                      : tbl.status === 'running'
+                        ? 'bg-blue-500/15 text-blue-500'
+                        : tbl.status === 'error'
+                          ? 'bg-rose-500/15 text-rose-500'
+                          : 'bg-slate-200 dark:bg-slate-800 text-slate-400'
+                  "
+                >
+                  {{
+                    tbl.status === 'done'
+                      ? 'Selesai'
+                      : tbl.status === 'running'
+                        ? 'Memproses…'
+                        : tbl.status === 'error'
+                          ? `Error (${tbl.failedStatements})`
+                          : 'Menunggu'
+                  }}
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -726,6 +958,37 @@ function noticeCategoryLabel(category: string): string {
               </div>
               <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                 Nonaktifkan sementara cek Foreign Key saat impor, lalu tampilkan konfirmasi info data referensi yang kurang setelah data masuk.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input v-model="replaceExistingTables" type="checkbox" class="rounded mt-0.5" />
+            <div>
+              <div class="font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                <Trash2 class="w-3.5 h-3.5 text-amber-500" />
+                Replace Tabel yang Sudah Ada (DROP TABLE IF EXISTS)
+              </div>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Hapus tabel lama sebelum membuat ulang tabel dari file impor agar struktur &amp; data terganti bersih.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input
+              :checked="errorPolicy === 'abort'"
+              type="checkbox"
+              class="rounded mt-0.5"
+              @change="errorPolicy = ($event.target as HTMLInputElement).checked ? 'abort' : 'skip_log'"
+            />
+            <div>
+              <div class="font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                <AlertTriangle class="w-3.5 h-3.5 text-rose-500" />
+                Stop Otomatis Jika Terjadi Error
+              </div>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Hentikan proses impor seketika begitu ada statement/baris yang gagal (tidak bisa dipulihkan).
               </p>
             </div>
           </label>

@@ -25,6 +25,8 @@ pub enum SecretKind {
     SshPassphrase,
     JumpSecret,
     HttpTunnelSecret,
+    VpnSecret,
+    VpnConfigText,
 }
 
 impl SecretKind {
@@ -35,6 +37,8 @@ impl SecretKind {
             Self::SshPassphrase => "ssh_passphrase",
             Self::JumpSecret => "jump_secret",
             Self::HttpTunnelSecret => "http_tunnel_secret",
+            Self::VpnSecret => "vpn_secret",
+            Self::VpnConfigText => "vpn_config_text",
         }
     }
 }
@@ -174,6 +178,20 @@ impl CredentialVault {
         }
     }
 
+    pub fn copy_secret(
+        &self,
+        src_profile_id: &str,
+        dst_profile_id: &str,
+        kind: SecretKind,
+    ) -> AppResult<bool> {
+        if let Some(secret) = self.get_secret(src_profile_id, kind)? {
+            self.set_secret(dst_profile_id, kind, &secret)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn delete_all_for_profile(&self, profile_id: &str) -> AppResult<()> {
         for kind in [
             SecretKind::DbPassword,
@@ -181,6 +199,8 @@ impl CredentialVault {
             SecretKind::SshPassphrase,
             SecretKind::JumpSecret,
             SecretKind::HttpTunnelSecret,
+            SecretKind::VpnSecret,
+            SecretKind::VpnConfigText,
         ] {
             let _ = self.delete_secret(profile_id, kind);
         }

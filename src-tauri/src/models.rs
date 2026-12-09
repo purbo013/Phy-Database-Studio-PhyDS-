@@ -137,6 +137,86 @@ impl Default for HttpTunnelConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnProvider {
+    None,
+    Wireguard,
+    Openvpn,
+    Tailscale,
+    Socks5,
+    HttpProxy,
+}
+
+impl Default for VpnProvider {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl VpnProvider {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Wireguard => "WireGuard (Userspace)",
+            Self::Openvpn => "OpenVPN (Isolated)",
+            Self::Tailscale => "Tailscale / Headscale",
+            Self::Socks5 => "SOCKS5 Proxy",
+            Self::HttpProxy => "HTTP CONNECT Proxy",
+        }
+    }
+}
+
+fn default_vpn_proxy_port() -> u16 {
+    1080
+}
+
+fn default_vpn_timeout() -> u32 {
+    25
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider: VpnProvider,
+    #[serde(default)]
+    pub config_file_path: Option<String>,
+    #[serde(default)]
+    pub proxy_host: String,
+    #[serde(default = "default_vpn_proxy_port")]
+    pub proxy_port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub control_url: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub openvpn_mode: Option<String>,
+    #[serde(default = "default_vpn_timeout")]
+    pub timeout_secs: u32,
+}
+
+impl Default for VpnConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: VpnProvider::None,
+            config_file_path: None,
+            proxy_host: "127.0.0.1".to_string(),
+            proxy_port: 1080,
+            username: None,
+            control_url: None,
+            binary_path: None,
+            openvpn_mode: Some("docker".to_string()),
+            timeout_secs: 25,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionGroup {
@@ -175,6 +255,8 @@ pub struct ConnectionProfile {
     pub ssh: SshConfig,
     #[serde(default)]
     pub http_tunnel: HttpTunnelConfig,
+    #[serde(default)]
+    pub vpn: VpnConfig,
     pub options: HashMap<String, String>,
     pub has_db_password: bool,
     pub has_ssh_password: bool,
@@ -182,6 +264,10 @@ pub struct ConnectionProfile {
     pub has_jump_secret: bool,
     #[serde(default)]
     pub has_http_tunnel_secret: bool,
+    #[serde(default)]
+    pub has_vpn_secret: bool,
+    #[serde(default)]
+    pub has_vpn_config_text: bool,
     pub last_connected_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -223,6 +309,12 @@ pub struct ConnectionInput {
     pub http_tunnel: Option<HttpTunnelConfig>,
     #[serde(default)]
     pub http_tunnel_secret: Option<String>,
+    #[serde(default)]
+    pub vpn: Option<VpnConfig>,
+    #[serde(default)]
+    pub vpn_secret: Option<String>,
+    #[serde(default)]
+    pub vpn_config_text: Option<String>,
     pub options: Option<HashMap<String, String>>,
 }
 
@@ -279,6 +371,10 @@ pub struct ActiveSessionInfo {
     pub capabilities: DriverCapabilities,
     pub in_transaction: bool,
     pub ssh_local_port: Option<u16>,
+    #[serde(default)]
+    pub vpn_local_port: Option<u16>,
+    #[serde(default)]
+    pub vpn_provider: Option<VpnProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,6 +563,8 @@ pub struct CrudBatchRequest {
     pub table: TableRef,
     pub mutations: Vec<RowMutation>,
     pub allow_unsafe_without_pk: bool,
+    #[serde(default)]
+    pub cascade_delete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -854,6 +952,63 @@ pub struct ImportExecuteRequest {
     pub disable_fk_checks: bool,
     #[serde(default = "default_import_true")]
     pub tolerant_mode: bool,
+    #[serde(default)]
+    pub replace_existing_tables: bool,
+    #[serde(default)]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTableProgress {
+    pub name: String,
+    pub status: String, // "pending" | "running" | "done" | "error"
+    pub total_statements: usize,
+    pub executed_statements: usize,
+    pub skipped_statements: usize,
+    pub failed_statements: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgressSnapshot {
+    pub job_id: String,
+    pub phase: String, // "parsing" | "preparing" | "importing" | "auditing" | "restoring" | "done" | "error"
+    pub current_table: Option<String>,
+    pub total_items: usize,
+    pub processed_items: usize,
+    pub executed_items: usize,
+    pub skipped_items: usize,
+    pub failed_items: usize,
+    pub tables: Vec<ImportTableProgress>,
+    pub finished: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferTableProgress {
+    pub source_table: String,
+    pub target_table: String,
+    pub status: String, // "pending" | "running" | "succeeded" | "partial" | "failed" | "cancelled"
+    pub rows_transferred: u64,
+    pub estimated_rows: Option<u64>,
+    pub batches_failed: usize,
+    pub error_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgressSnapshot {
+    pub job_id: String,
+    pub current_table: Option<String>,
+    pub total_tables: usize,
+    pub completed_tables: usize,
+    pub succeeded_tables: usize,
+    pub failed_tables: usize,
+    pub total_rows_transferred: u64,
+    pub tables: Vec<TransferTableProgress>,
+    pub finished: bool,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

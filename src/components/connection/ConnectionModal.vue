@@ -10,6 +10,7 @@ import {
   Globe,
   KeyRound,
   Loader2,
+  Network,
   ShieldAlert,
   ShieldCheck,
   Terminal,
@@ -27,6 +28,9 @@ import type {
   GeneratedHttpTunnelScript,
   HttpTunnelConfig,
   StructuredAppError,
+  VpnConfig,
+  VpnProvider,
+  VpnToolsDetection,
 } from '@/types/database';
 
 const props = defineProps<{
@@ -43,24 +47,38 @@ const activityStore = useActivityStore();
 const connStore = useConnectionStore();
 const toasts = useToastStore();
 
-const activeTab = ref<'general' | 'ssh' | 'http' | 'ssl' | 'safety'>('general');
+const activeTab = ref<'general' | 'vpn' | 'ssh' | 'http' | 'ssl' | 'safety'>('general');
 const generatedScript = ref<GeneratedHttpTunnelScript | null>(null);
 const generatingScript = ref(false);
 const testingDb = ref(false);
 const testingSsh = ref(false);
+const testingVpn = ref(false);
+const vpnTools = ref<VpnToolsDetection | null>(null);
+const pasteVpnConfig = ref(false);
 const savingOnly = ref(false);
 const savingConnect = ref(false);
 const isModalBusy = computed(
-  () => testingDb.value || testingSsh.value || savingOnly.value || savingConnect.value,
+  () =>
+    testingDb.value ||
+    testingSsh.value ||
+    testingVpn.value ||
+    savingOnly.value ||
+    savingConnect.value,
 );
 const busyMessage = computed(() => {
+  if (testingVpn.value) {
+    return `Testing isolated Local VPN/Proxy (${form.vpn?.provider || 'vpn'})…`;
+  }
   if (testingSsh.value) {
     return `Testing SSH Tunnel to ${form.ssh.host || 'server'}:${form.ssh.port || 22}…`;
   }
   if (testingDb.value) {
+    const viaParts: string[] = [];
+    if (form.vpn?.enabled && form.vpn.provider !== 'none') viaParts.push(`Local ${form.vpn.provider}`);
+    if (form.ssh.enabled) viaParts.push('SSH Tunnel');
     return form.engine === 'sqlite'
       ? 'Verifying SQLite database file…'
-      : `Testing ${form.engine.toUpperCase()} connection to ${form.host}:${form.port}${form.ssh.enabled ? ' (via SSH Tunnel)' : ''}…`;
+      : `Testing ${form.engine.toUpperCase()} connection to ${form.host}:${form.port}${viaParts.length ? ` (via ${viaParts.join(' + ')})` : ''}…`;
   }
   if (savingConnect.value) {
     return `Saving profile & opening live session to ${form.engine === 'sqlite' ? (form.filePath || 'SQLite') : `${form.host}:${form.port}`}…`;
@@ -85,6 +103,21 @@ function defaultHttpTunnel(): HttpTunnelConfig {
     socketPath: '',
     allowInsecureHttp: false,
     verifyTls: true,
+  };
+}
+
+function defaultVpnConfig(): VpnConfig {
+  return {
+    enabled: false,
+    provider: 'wireguard',
+    configFilePath: '',
+    proxyHost: '127.0.0.1',
+    proxyPort: 1080,
+    username: '',
+    controlUrl: '',
+    binaryPath: '',
+    openvpnMode: 'docker',
+    timeoutSecs: 25,
   };
 }
 
@@ -133,6 +166,9 @@ function defaultDraft(): ConnectionInput {
     jumpSecret: '',
     httpTunnel: defaultHttpTunnel(),
     httpTunnelSecret: '',
+    vpn: defaultVpnConfig(),
+    vpnSecret: '',
+    vpnConfigText: '',
     options: {},
   };
 }
@@ -181,14 +217,26 @@ watch(
         jumpSecret: '',
         httpTunnel: { ...defaultHttpTunnel(), ...(prof.httpTunnel ?? {}) },
         httpTunnelSecret: '',
+        vpn: {
+          ...defaultVpnConfig(),
+          ...(prof.vpn ?? {}),
+          provider: prof.vpn?.provider && prof.vpn.provider !== 'none' ? prof.vpn.provider : 'wireguard',
+        },
+        vpnSecret: '',
+        vpnConfigText: '',
         options: { ...prof.options },
       });
       showJumpHost.value = Boolean(prof.ssh.jumpHost);
       pastePrivateKey.value = Boolean(prof.ssh.privateKeyPath?.includes('BEGIN '));
+      pasteVpnConfig.value = Boolean(prof.hasVpnConfigText && !prof.vpn?.configFilePath);
     } else {
       Object.assign(form, defaultDraft());
       showJumpHost.value = false;
       pastePrivateKey.value = false;
+      pasteVpnConfig.value = false;
+    }
+    if (!vpnTools.value) {
+      backendApi.detectVpnTools().then((t) => { vpnTools.value = t; }).catch(() => {});
     }
   },
   { immediate: true },
@@ -201,6 +249,55 @@ const supportsHttpTunnel = computed(() =>
 function onToggleHttpTunnel() {
   if (form.httpTunnel?.enabled) {
     form.ssh.enabled = false;
+    if (form.vpn) form.vpn.enabled = false;
+  }
+}
+
+function onToggleVpn() {
+  if (form.vpn?.enabled) {
+    if (form.vpn.provider === 'none') form.vpn.provider = 'wireguard';
+    if (form.httpTunnel) form.httpTunnel.enabled = false;
+  }
+}
+
+function onSelectVpnProvider(provider: VpnProvider) {
+  if (!form.vpn) return;
+  form.vpn.provider = provider;
+  if (provider === 'socks5' && (!form.vpn.proxyPort || form.vpn.proxyPort === 8080 || form.vpn.proxyPort === 1055)) {
+    form.vpn.proxyPort = 1080;
+  } else if (provider === 'http_proxy' && (!form.vpn.proxyPort || form.vpn.proxyPort === 1080 || form.vpn.proxyPort === 1055)) {
+    form.vpn.proxyPort = 8080;
+  } else if (provider === 'tailscale' && (!form.vpn.proxyPort || form.vpn.proxyPort === 1080 || form.vpn.proxyPort === 8080)) {
+    form.vpn.proxyPort = 1055;
+  }
+}
+
+async function browseVpnConfigFile() {
+  if (!form.vpn) return;
+  const isWg = form.vpn.provider === 'wireguard';
+  const selected = await pickLocalPathDialog({
+    title: isWg ? 'Select WireGuard Config (.conf)' : 'Select OpenVPN Config (.ovpn)',
+    extensions: isWg ? ['conf'] : ['ovpn', 'conf'],
+    placeholder: isWg ? 'C:\\vpn\\wg0.conf' : 'C:\\vpn\\client.ovpn',
+  });
+  if (selected) {
+    form.vpn.configFilePath = selected;
+    pasteVpnConfig.value = false;
+  }
+}
+
+async function handleTestVpn() {
+  testingVpn.value = true;
+  testSuccessMsg.value = null;
+  testError.value = null;
+  try {
+    const res = await backendApi.testVpnConfig(buildPayload());
+    const warnSuffix = res.warnings.length ? ` — Note: ${res.warnings[0]}` : '';
+    testSuccessMsg.value = `${res.summary} (${res.latencyMs} ms)${warnSuffix}`;
+  } catch (e) {
+    testError.value = normalizeAppError(e);
+  } finally {
+    testingVpn.value = false;
   }
 }
 
@@ -455,6 +552,20 @@ function copyErrorDetail() {
           @click="activeTab = 'general'"
         >
           General
+        </button>
+        <button
+          v-if="!isSqlite"
+          type="button"
+          class="py-2.5 border-b-2 transition flex items-center gap-1.5"
+          :class="activeTab === 'vpn' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+          @click="activeTab = 'vpn'"
+        >
+          <Network class="w-3.5 h-3.5" />
+          Local VPN / Proxy
+          <span
+            v-if="form.vpn?.enabled && form.vpn.provider !== 'none'"
+            class="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/20 text-emerald-500 uppercase"
+          >ON</span>
         </button>
         <button
           v-if="!isSqlite"
@@ -870,6 +981,391 @@ function copyErrorDetail() {
                 <Loader2 v-if="testingSsh" class="w-3.5 h-3.5 animate-spin" />
                 <Terminal v-else class="w-3.5 h-3.5" />
                 Test SSH Tunnel Only
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- LOCAL VPN / PROXY TAB -->
+        <template v-else-if="activeTab === 'vpn' && form.vpn">
+          <div class="p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 space-y-1 text-[11px]">
+            <div class="font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+              <Network class="w-3.5 h-3.5 shrink-0" />
+              Per-App Isolated VPN &amp; Proxy Tunnel (DbEditor Only)
+            </div>
+            <p class="text-slate-500 dark:text-slate-400">
+              Routes only this database connection through a local loopback tunnel (127.0.0.1) without altering OS routing tables or affecting browsers/other apps. Can be chained with SSH Tunnel.
+            </p>
+          </div>
+
+          <label class="flex items-center gap-2 font-medium cursor-pointer">
+            <input
+              v-model="form.vpn.enabled"
+              type="checkbox"
+              class="rounded"
+              @change="onToggleVpn"
+            />
+            <span>Enable Isolated Local VPN / Proxy for this connection</span>
+          </label>
+
+          <div v-if="form.vpn.enabled" class="space-y-3 pt-1">
+            <!-- Provider Selector -->
+            <div class="grid grid-cols-5 gap-1.5">
+              <button
+                v-for="opt in ([
+                  { id: 'wireguard', label: 'WireGuard' },
+                  { id: 'openvpn', label: 'OpenVPN' },
+                  { id: 'tailscale', label: 'Tailscale' },
+                  { id: 'socks5', label: 'SOCKS5' },
+                  { id: 'http_proxy', label: 'HTTP Proxy' },
+                ] as const)"
+                :key="opt.id"
+                type="button"
+                class="py-1.5 px-2 rounded-lg border text-[11px] font-semibold transition"
+                :class="
+                  form.vpn.provider === opt.id
+                    ? 'border-emerald-500 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-slate-700/70 hover:bg-slate-100 dark:hover:bg-slate-800/60 text-slate-600 dark:text-slate-300'
+                "
+                @click="onSelectVpnProvider(opt.id)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <!-- WIREGUARD -->
+            <div v-if="form.vpn.provider === 'wireguard'" class="space-y-3">
+              <div
+                v-if="vpnTools"
+                class="px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between"
+                :class="
+                  vpnTools.wireproxy.available
+                    ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-600 dark:text-emerald-400'
+                    : 'border-amber-500/30 bg-amber-500/5 text-amber-600 dark:text-amber-400'
+                "
+              >
+                <span>
+                  <strong>wireproxy</strong>:
+                  {{ vpnTools.wireproxy.available ? `Detected (${vpnTools.wireproxy.path})` : 'Not found in PATH — set custom path below or install wireproxy' }}
+                </span>
+              </div>
+
+              <div class="flex items-center justify-between">
+                <label class="font-medium">WireGuard Config (.conf)</label>
+                <button
+                  type="button"
+                  class="text-[11px] text-blue-500 hover:underline"
+                  @click="pasteVpnConfig = !pasteVpnConfig"
+                >
+                  {{ pasteVpnConfig ? 'Use .conf File Path Instead' : 'Paste .conf Content (Stored in OS Vault)' }}
+                </button>
+              </div>
+
+              <div v-if="!pasteVpnConfig" class="flex gap-2">
+                <input
+                  v-model="form.vpn.configFilePath"
+                  type="text"
+                  placeholder="C:\vpn\wg0.conf"
+                  class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                />
+                <button
+                  type="button"
+                  class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                  @click="browseVpnConfigFile"
+                >
+                  <FolderOpen class="w-3.5 h-3.5" />
+                  Browse
+                </button>
+              </div>
+              <textarea
+                v-else
+                v-model="form.vpnConfigText"
+                rows="5"
+                :placeholder="editingProfile?.hasVpnConfigText ? '(WireGuard .conf saved securely in OS Vault — paste here to replace)' : '[Interface]\nPrivateKey = ...\nAddress = 10.66.66.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = vpn.example.com:51820\nAllowedIPs = 10.66.66.0/24'"
+                class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono text-[11px]"
+              />
+
+              <div class="grid grid-cols-12 gap-3">
+                <div class="col-span-9">
+                  <label class="block font-medium mb-1">Custom wireproxy Binary Path (Optional)</label>
+                  <input
+                    v-model="form.vpn.binaryPath"
+                    type="text"
+                    placeholder="Auto-detect from PATH or app folder"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div class="col-span-3">
+                  <label class="block font-medium mb-1">Timeout (s)</label>
+                  <input
+                    v-model.number="form.vpn.timeoutSecs"
+                    type="number"
+                    min="5"
+                    max="120"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- OPENVPN -->
+            <div v-else-if="form.vpn.provider === 'openvpn'" class="space-y-3">
+              <div class="grid grid-cols-12 gap-3">
+                <div class="col-span-8">
+                  <label class="block font-medium mb-1">Isolation Mode</label>
+                  <select
+                    v-model="form.vpn.openvpnMode"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                  >
+                    <option value="docker">Docker Isolated Container (Zero Host OS Route Changes)</option>
+                    <option value="socks_bridge">Local OpenVPN SOCKS5 Bridge (Existing Proxy)</option>
+                    <option value="binary">Custom Userspace OpenVPN Proxy Binary</option>
+                  </select>
+                </div>
+                <div class="col-span-4">
+                  <label class="block font-medium mb-1">Timeout (s)</label>
+                  <input
+                    v-model.number="form.vpn.timeoutSecs"
+                    type="number"
+                    min="5"
+                    max="180"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div
+                v-if="form.vpn.openvpnMode === 'docker' && vpnTools"
+                class="px-2.5 py-1.5 rounded-lg border text-[11px]"
+                :class="
+                  vpnTools.docker.available
+                    ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-600 dark:text-emerald-400'
+                    : 'border-amber-500/30 bg-amber-500/5 text-amber-600 dark:text-amber-400'
+                "
+              >
+                <strong>docker</strong>:
+                {{ vpnTools.docker.available ? `Detected (${vpnTools.docker.path})` : 'Not detected — install Docker Desktop or switch to SOCKS5 Bridge mode' }}
+              </div>
+
+              <template v-if="form.vpn.openvpnMode === 'socks_bridge'">
+                <div class="grid grid-cols-12 gap-3">
+                  <div class="col-span-8">
+                    <label class="block font-medium mb-1">Bridge SOCKS5 Host</label>
+                    <input
+                      v-model="form.vpn.proxyHost"
+                      type="text"
+                      placeholder="127.0.0.1"
+                      class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                    />
+                  </div>
+                  <div class="col-span-4">
+                    <label class="block font-medium mb-1">Bridge Port</label>
+                    <input
+                      v-model.number="form.vpn.proxyPort"
+                      type="number"
+                      placeholder="1080"
+                      class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                    />
+                  </div>
+                </div>
+              </template>
+              <template v-else>
+                <div class="flex items-center justify-between">
+                  <label class="font-medium">OpenVPN Profile (.ovpn)</label>
+                  <button
+                    type="button"
+                    class="text-[11px] text-blue-500 hover:underline"
+                    @click="pasteVpnConfig = !pasteVpnConfig"
+                  >
+                    {{ pasteVpnConfig ? 'Use .ovpn File Path Instead' : 'Paste .ovpn Content (Stored in OS Vault)' }}
+                  </button>
+                </div>
+
+                <div v-if="!pasteVpnConfig" class="flex gap-2">
+                  <input
+                    v-model="form.vpn.configFilePath"
+                    type="text"
+                    placeholder="C:\vpn\client.ovpn"
+                    class="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                  <button
+                    type="button"
+                    class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                    @click="browseVpnConfigFile"
+                  >
+                    <FolderOpen class="w-3.5 h-3.5" />
+                    Browse
+                  </button>
+                </div>
+                <textarea
+                  v-else
+                  v-model="form.vpnConfigText"
+                  rows="5"
+                  :placeholder="editingProfile?.hasVpnConfigText ? '(OpenVPN .ovpn saved securely in OS Vault — paste here to replace)' : 'client\ndev tun\nproto udp\nremote vpn.example.com 1194\n...'"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono text-[11px]"
+                />
+
+                <div class="grid grid-cols-12 gap-3">
+                  <div class="col-span-6">
+                    <label class="block font-medium mb-1">OpenVPN Username (Optional)</label>
+                    <input
+                      v-model="form.vpn.username"
+                      type="text"
+                      placeholder="vpn_user"
+                      class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                    />
+                  </div>
+                  <div class="col-span-6">
+                    <label class="block font-medium mb-1">OpenVPN Password (OS Vault)</label>
+                    <input
+                      v-model="form.vpnSecret"
+                      type="password"
+                      :placeholder="editingProfile?.hasVpnSecret ? '•••••••• (saved in OS Vault)' : 'Optional password'"
+                      class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                    />
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- TAILSCALE / HEADSCALE -->
+            <div v-else-if="form.vpn.provider === 'tailscale'" class="space-y-3">
+              <div
+                v-if="vpnTools"
+                class="px-2.5 py-1.5 rounded-lg border text-[11px]"
+                :class="
+                  vpnTools.tailscaled.available
+                    ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-600 dark:text-emerald-400'
+                    : 'border-slate-300 dark:border-slate-700 bg-slate-50/50 dark:bg-surface-850/50 text-slate-500'
+                "
+              >
+                <strong>tailscaled</strong>:
+                {{ vpnTools.tailscaled.available ? `Detected (${vpnTools.tailscaled.path})` : 'Not detected in PATH — you can still connect via local Tailscale SOCKS5 (127.0.0.1:1055)' }}
+              </div>
+
+              <div class="grid grid-cols-12 gap-3">
+                <div class="col-span-8">
+                  <label class="block font-medium mb-1">Headscale Control URL (Leave blank for Tailscale Cloud)</label>
+                  <input
+                    v-model="form.vpn.controlUrl"
+                    type="text"
+                    placeholder="https://headscale.yourdomain.com"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div class="col-span-4">
+                  <label class="block font-medium mb-1">Timeout (s)</label>
+                  <input
+                    v-model.number="form.vpn.timeoutSecs"
+                    type="number"
+                    min="5"
+                    max="120"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label class="block font-medium mb-1">Tailscale / Headscale Auth Key (OS Vault — triggers isolated userspace tailscaled)</label>
+                <input
+                  v-model="form.vpnSecret"
+                  type="password"
+                  :placeholder="editingProfile?.hasVpnSecret ? '•••••••• (saved in OS Vault)' : 'tskey-auth-... (leave empty to use existing local SOCKS5 below)'"
+                  class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                />
+              </div>
+
+              <div class="grid grid-cols-12 gap-3">
+                <div class="col-span-8">
+                  <label class="block font-medium mb-1">Local Tailscale SOCKS5 Host (if no Auth Key)</label>
+                  <input
+                    v-model="form.vpn.proxyHost"
+                    type="text"
+                    placeholder="127.0.0.1"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div class="col-span-4">
+                  <label class="block font-medium mb-1">SOCKS5 Port</label>
+                  <input
+                    v-model.number="form.vpn.proxyPort"
+                    type="number"
+                    placeholder="1055"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- SOCKS5 / HTTP CONNECT PROXY -->
+            <div v-else-if="form.vpn.provider === 'socks5' || form.vpn.provider === 'http_proxy'" class="space-y-3">
+              <div class="px-2.5 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 text-emerald-600 dark:text-emerald-400 text-[11px]">
+                Built-in pure Rust {{ form.vpn.provider === 'socks5' ? 'SOCKS5 (RFC 1928)' : 'HTTP CONNECT' }} forwarder — zero external binaries required.
+              </div>
+              <div class="grid grid-cols-12 gap-3">
+                <div class="col-span-6">
+                  <label class="block font-medium mb-1">Proxy Host</label>
+                  <input
+                    v-model="form.vpn.proxyHost"
+                    type="text"
+                    placeholder="127.0.0.1"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div class="col-span-3">
+                  <label class="block font-medium mb-1">Port</label>
+                  <input
+                    v-model.number="form.vpn.proxyPort"
+                    type="number"
+                    :placeholder="form.vpn.provider === 'socks5' ? '1080' : '8080'"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div class="col-span-3">
+                  <label class="block font-medium mb-1">Timeout (s)</label>
+                  <input
+                    v-model.number="form.vpn.timeoutSecs"
+                    type="number"
+                    min="3"
+                    max="120"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-12 gap-3">
+                <div class="col-span-6">
+                  <label class="block font-medium mb-1">Proxy Username (Optional)</label>
+                  <input
+                    v-model="form.vpn.username"
+                    type="text"
+                    placeholder="Optional"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                  />
+                </div>
+                <div class="col-span-6">
+                  <label class="block font-medium mb-1">Proxy Password (OS Vault)</label>
+                  <input
+                    v-model="form.vpnSecret"
+                    type="password"
+                    :placeholder="editingProfile?.hasVpnSecret ? '•••••••• (saved in OS Vault)' : 'Optional'"
+                    class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-3 py-2"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Test Local VPN/Proxy button -->
+            <div class="pt-1 flex justify-end">
+              <button
+                type="button"
+                :disabled="isModalBusy"
+                class="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                @click="handleTestVpn"
+              >
+                <Loader2 v-if="testingVpn" class="w-3.5 h-3.5 animate-spin" />
+                <Network v-else class="w-3.5 h-3.5" />
+                Test Local VPN / Proxy
               </button>
             </div>
           </div>

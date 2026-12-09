@@ -15,6 +15,7 @@ pub mod security;
 pub mod ssh;
 pub mod storage;
 pub mod transfer;
+pub mod vpn;
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent};
@@ -85,8 +86,10 @@ pub fn run() {
             let shared_state = Arc::new(AppState {
                 store: Arc::new(store),
                 vault: CredentialVault::new_os_vault(),
-                sessions: Arc::new(SessionManager::new(known_hosts_path)),
+                sessions: Arc::new(SessionManager::new(known_hosts_path, app_data_dir.clone())),
                 cancel_registry: QueryCancelRegistry::default(),
+                import_progress: std::sync::Mutex::new(std::collections::HashMap::new()),
+                transfer_progress: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
 
             #[cfg(debug_assertions)]
@@ -107,6 +110,8 @@ pub fn run() {
             commands::duplicate_connection_profile,
             commands::delete_connection_profile,
             commands::test_ssh_config,
+            commands::detect_vpn_tools,
+            commands::test_vpn_config,
             commands::test_connection_config,
             commands::connect_profile,
             commands::disconnect_session,
@@ -142,6 +147,7 @@ pub fn run() {
             commands::get_app_settings,
             commands::save_app_settings,
             commands::list_app_logs,
+            commands::append_app_log,
             commands::clear_app_logs,
             commands::generate_create_table_ddl,
             commands::generate_alter_table_ddl,
@@ -158,6 +164,8 @@ pub fn run() {
             commands::generate_privilege_sql,
             commands::preview_data_import,
             commands::execute_data_import,
+            commands::cancel_data_import,
+            commands::get_import_progress,
             commands::list_import_templates,
             commands::save_import_template,
             commands::delete_import_template,
@@ -174,6 +182,7 @@ pub fn run() {
             commands::preview_data_transfer,
             commands::execute_data_transfer,
             commands::cancel_data_transfer,
+            commands::get_transfer_progress,
             commands::list_workspace_sessions,
             commands::save_workspace_session,
             commands::delete_workspace_session,

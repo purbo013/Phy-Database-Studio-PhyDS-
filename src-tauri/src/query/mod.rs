@@ -777,6 +777,7 @@ mod tests {
             table: structure.table.clone(),
             mutations: vec![RowMutation::Update { keys, changes }],
             allow_unsafe_without_pk: false,
+            cascade_delete: false,
         };
 
         assert!(generate_crud_statements(&req, &structure, DatabaseEngine::Sqlite).is_err());

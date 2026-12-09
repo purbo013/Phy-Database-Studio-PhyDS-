@@ -23,6 +23,7 @@ import { isTauriRuntime, saveTextContentDialog } from '@/services/platform';
 import { formatRowsForClipboard } from '@/services/sqlTools';
 import { useActivityStore } from '@/stores/activityStore';
 import { useConnectionStore } from '@/stores/connectionStore';
+import { useLogStore } from '@/stores/logStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type {
@@ -39,6 +40,7 @@ const props = defineProps<{
 
 const activityStore = useActivityStore();
 const connStore = useConnectionStore();
+const logStore = useLogStore();
 const workspaceStore = useWorkspaceStore();
 const toasts = useToastStore();
 
@@ -61,8 +63,8 @@ const snippetDraft = ref<SqlSnippet>({
   isBuiltin: false,
 });
 
-const logs = ref<LogEntry[]>([]);
-const loadingLogs = ref(false);
+const logs = computed<LogEntry[]>(() => logStore.entries);
+const loadingLogs = computed(() => logStore.loading);
 const logLevelFilter = ref<string>('ALL');
 const logSearch = ref('');
 
@@ -137,12 +139,7 @@ async function loadSnippets() {
 }
 
 async function loadLogs() {
-  loadingLogs.value = true;
-  try {
-    logs.value = await backendApi.listAppLogs();
-  } finally {
-    loadingLogs.value = false;
-  }
+  await logStore.refreshFromBackend();
 }
 
 async function stopActiveQuery() {
@@ -770,7 +767,7 @@ async function exportSanitizedLogs() {
           <button
             type="button"
             class="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-rose-500"
-            @click="backendApi.clearAppLogs().then(loadLogs)"
+            @click="logStore.clear()"
           >
             Clear
           </button>

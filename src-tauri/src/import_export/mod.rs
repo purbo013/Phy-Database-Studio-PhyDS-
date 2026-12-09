@@ -2,6 +2,7 @@ pub mod xlsx;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use base64::Engine;
@@ -17,8 +18,9 @@ use crate::error::{AppError, AppResult, ErrorCategory};
 use crate::models::{
     ColumnDraft, ColumnInfo, CreateTableSpec, DataPreviewRequest, DatabaseEngine, ExportScope,
     ImportColumnMapping, ImportDataNotice, ImportExecuteRequest, ImportExecutionReport,
-    ImportPreviewRequest, ImportPreviewResponse, ImportRowError, QueryOptions, RichExportRequest,
-    RichExportResult, SchemaExportOptions, TableRef,
+    ImportPreviewRequest, ImportPreviewResponse, ImportProgressSnapshot, ImportRowError,
+    ImportTableProgress, QueryOptions, RichExportRequest, RichExportResult, SchemaExportOptions,
+    TableRef,
 };
 use crate::query::{
     json_value_to_sql_literal, qualified_table_name, quote_ident, split_sql_statements,
@@ -568,7 +570,13 @@ fn extract_sql_touched_table(sql: &str) -> Option<String> {
             let into_pos = tokens.iter().position(|t| t.eq_ignore_ascii_case("INTO"))?;
             tokens.get(into_pos + 1).map(|t| strip_sql_ident(t))
         }
-        ("ALTER", "TABLE") => Some(strip_sql_ident(tokens[2])),
+        ("ALTER", "TABLE") => {
+            if tokens.get(2).map(|t| t.eq_ignore_ascii_case("ONLY")).unwrap_or(false) {
+                tokens.get(3).map(|t| strip_sql_ident(t))
+            } else {
+                Some(strip_sql_ident(tokens[2]))
+            }
+        }
         ("CREATE", "TABLE") => {
             if tokens.len() >= 6
                 && tokens[2].eq_ignore_ascii_case("IF")
@@ -583,6 +591,57 @@ fn extract_sql_touched_table(sql: &str) -> Option<String> {
         _ => None,
     }
     .filter(|s| !s.is_empty())
+}
+
+fn extract_create_table_target(sql: &str) -> Option<String> {
+    let tokens: Vec<&str> = sql.split_whitespace().take(8).collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    if !tokens[0].eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    let mut idx = 1usize;
+    if tokens
+        .get(idx)
+        .map(|t| t.eq_ignore_ascii_case("TEMP") || t.eq_ignore_ascii_case("TEMPORARY") || t.eq_ignore_ascii_case("UNLOGGED"))
+        .unwrap_or(false)
+    {
+        idx += 1;
+    }
+    if !tokens.get(idx).map(|t| t.eq_ignore_ascii_case("TABLE")).unwrap_or(false) {
+        return None;
+    }
+    idx += 1;
+    if tokens.get(idx).map(|t| t.eq_ignore_ascii_case("IF")).unwrap_or(false)
+        && tokens.get(idx + 1).map(|t| t.eq_ignore_ascii_case("NOT")).unwrap_or(false)
+        && tokens.get(idx + 2).map(|t| t.eq_ignore_ascii_case("EXISTS")).unwrap_or(false)
+    {
+        idx += 3;
+    }
+    let raw = tokens.get(idx)?;
+    let cleaned = raw.split('(').next().unwrap_or(raw).trim().trim_end_matches(';');
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn is_bare_transaction_control(sql: &str) -> bool {
+    let cleaned = sql.trim().trim_end_matches(';').trim().to_uppercase();
+    matches!(
+        cleaned.as_str(),
+        "BEGIN"
+            | "BEGIN TRANSACTION"
+            | "BEGIN WORK"
+            | "START TRANSACTION"
+            | "COMMIT"
+            | "COMMIT TRANSACTION"
+            | "COMMIT WORK"
+            | "END"
+            | "END TRANSACTION"
+    )
 }
 
 fn is_set_fk_checks_on(sql: &str) -> bool {
@@ -761,7 +820,7 @@ fn try_heal_sql_statement(
         ));
     }
 
-    // 4. Duplicate key / constraint / index name on ALTER TABLE or CREATE INDEX
+    // 4. Duplicate object / key / constraint / index / type / sequence / schema / view / function
     if err_lower.contains("1061")
         || err_lower.contains("1826")
         || err_lower.contains("duplicate key name")
@@ -770,7 +829,18 @@ fn try_heal_sql_statement(
         || (err_lower.contains("already exists")
             && (upper.starts_with("ALTER TABLE")
                 || upper.starts_with("CREATE INDEX")
-                || upper.starts_with("CREATE UNIQUE INDEX")))
+                || upper.starts_with("CREATE UNIQUE INDEX")
+                || upper.starts_with("CREATE TYPE")
+                || upper.starts_with("CREATE SEQUENCE")
+                || upper.starts_with("CREATE SCHEMA")
+                || upper.starts_with("CREATE DOMAIN")
+                || upper.starts_with("CREATE EXTENSION")
+                || upper.starts_with("CREATE FUNCTION")
+                || upper.starts_with("CREATE PROCEDURE")
+                || upper.starts_with("CREATE TRIGGER")
+                || upper.starts_with("CREATE VIEW")
+                || upper.starts_with("CREATE MATERIALIZED VIEW")
+                || upper.starts_with("CREATE RULE")))
     {
         return Some((
             None,
@@ -780,7 +850,7 @@ fn try_heal_sql_statement(
                 table: tbl,
                 column: None,
                 affected_count: 1,
-                message: "Index/constraint sudah ada sebelumnya; dilewati dengan aman.".into(),
+                message: "Objek/index/constraint/tipe sudah ada sebelumnya; dilewati dengan aman.".into(),
                 detail: Some(err_msg.to_string()),
             },
         ));
@@ -1115,6 +1185,33 @@ fn build_batch_insert_sql(
     }
 }
 
+pub type ImportProgressMap = Mutex<HashMap<String, ImportProgressSnapshot>>;
+
+fn update_import_progress(
+    progress: Option<(&ImportProgressMap, &str)>,
+    updater: impl FnOnce(&mut ImportProgressSnapshot),
+) {
+    if let Some((map, job_id)) = progress {
+        if let Ok(mut guard) = map.lock() {
+            let entry = guard
+                .entry(job_id.to_string())
+                .or_insert_with(|| ImportProgressSnapshot {
+                    job_id: job_id.to_string(),
+                    phase: "parsing".into(),
+                    current_table: None,
+                    total_items: 0,
+                    processed_items: 0,
+                    executed_items: 0,
+                    skipped_items: 0,
+                    failed_items: 0,
+                    tables: Vec::new(),
+                    finished: false,
+                });
+            updater(entry);
+        }
+    }
+}
+
 pub(crate) async fn execute_resilient_sql_statements(
     session: &ManagedSession,
     stmts: &[crate::query::ParsedStatement],
@@ -1123,9 +1220,77 @@ pub(crate) async fn execute_resilient_sql_statements(
     target_schema: Option<&str>,
     disable_fk_checks: bool,
     tolerant_mode: bool,
+    replace_existing_tables: bool,
     abort_on_error: bool,
+    logger: Option<&crate::storage::LocalStore>,
+    progress: Option<(&ImportProgressMap, &str)>,
+    cancel_token: CancellationToken,
 ) -> (usize, usize, Vec<ImportRowError>, Vec<ImportDataNotice>) {
     let engine = session.profile.engine;
+    let total = stmts.len();
+    let conn_name = Some(session.profile.name.as_str());
+
+    // Pre-scan statements to build ordered per-table progress list
+    let mut table_order: Vec<String> = Vec::new();
+    let mut table_index_by_name: HashMap<String, usize> = HashMap::new();
+    let mut stmt_table_indices: Vec<usize> = Vec::with_capacity(total);
+    let mut table_counts: Vec<usize> = Vec::new();
+    for s in stmts {
+        let label = extract_sql_touched_table(&s.sql)
+            .unwrap_or_else(|| "Setup / Session".to_string());
+        let t_idx = if let Some(&existing) = table_index_by_name.get(&label) {
+            existing
+        } else {
+            let next = table_order.len();
+            table_order.push(label.clone());
+            table_index_by_name.insert(label, next);
+            table_counts.push(0);
+            next
+        };
+        table_counts[t_idx] += 1;
+        stmt_table_indices.push(t_idx);
+    }
+
+    let initial_tables: Vec<ImportTableProgress> = table_order
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ImportTableProgress {
+            name: name.clone(),
+            status: "pending".into(),
+            total_statements: table_counts[i],
+            executed_statements: 0,
+            skipped_statements: 0,
+            failed_statements: 0,
+        })
+        .collect();
+
+    update_import_progress(progress, |p| {
+        p.phase = "preparing".into();
+        p.total_items = total;
+        p.processed_items = 0;
+        p.executed_items = 0;
+        p.skipped_items = 0;
+        p.failed_items = 0;
+        p.tables = initial_tables;
+        p.current_table = None;
+        p.finished = false;
+    });
+
+    if let Some(store) = logger {
+        store.append_log(
+            "INFO",
+            "import",
+            conn_name,
+            &format!(
+                "SQL import started: {} statement(s) across {} section(s) (tolerant={}, bypass_fk={})",
+                total,
+                table_order.len(),
+                tolerant_mode,
+                disable_fk_checks
+            ),
+        );
+    }
+
     let sess_state = prepare_import_session(
         session,
         engine,
@@ -1135,18 +1300,103 @@ pub(crate) async fn execute_resilient_sql_statements(
     )
     .await;
 
+    update_import_progress(progress, |p| {
+        p.phase = "importing".into();
+    });
+
     let mut executed = 0usize;
     let mut skipped = 0usize;
     let mut errors = Vec::new();
     let mut notices = Vec::new();
     let mut touched_set: HashSet<String> = HashSet::new();
+    let mut last_progress_log = Instant::now();
+    let mut logged_errors = 0usize;
+    let mut logged_notices = 0usize;
+    let mut was_cancelled = false;
+    let mut aborted_on_error = false;
 
     for (idx, s) in stmts.iter().enumerate() {
-        if disable_fk_checks
+        if cancel_token.is_cancelled() {
+            was_cancelled = true;
+            if let Some(store) = logger {
+                store.append_log(
+                    "WARN",
+                    "import",
+                    conn_name,
+                    &format!(
+                        "SQL import dihentikan oleh pengguna pada statement {}/{} ({} ok, {} skipped, {} failed)",
+                        idx,
+                        total,
+                        executed,
+                        skipped,
+                        errors.len()
+                    ),
+                );
+            }
+            notices.push(ImportDataNotice {
+                severity: "warning".into(),
+                category: "schema_adjusted".into(),
+                table: None,
+                column: None,
+                affected_count: total.saturating_sub(idx),
+                message: format!(
+                    "Impor dihentikan oleh pengguna pada statement {} dari {}.",
+                    idx, total
+                ),
+                detail: None,
+            });
+            break;
+        }
+        let t_idx = stmt_table_indices[idx];
+        let t_name = &table_order[t_idx];
+        update_import_progress(progress, |p| {
+            p.current_table = Some(t_name.clone());
+            if let Some(tp) = p.tables.get_mut(t_idx) {
+                if tp.status == "pending" {
+                    tp.status = "running".into();
+                }
+            }
+        });
+
+        if let Some(store) = logger {
+            if idx > 0 && (idx % 250 == 0 || last_progress_log.elapsed().as_secs() >= 5) {
+                store.append_log(
+                    "INFO",
+                    "import",
+                    conn_name,
+                    &format!(
+                        "SQL import progress: {}/{} statements [{}] ({} ok, {} skipped, {} failed)",
+                        idx,
+                        total,
+                        t_name,
+                        executed,
+                        skipped,
+                        errors.len()
+                    ),
+                );
+                last_progress_log = Instant::now();
+            }
+        }
+        let mut stmt_outcome: u8 = 0; // 0 = executed, 1 = skipped, 2 = failed
+        if (disable_fk_checks
             && matches!(engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb)
-            && is_set_fk_checks_on(&s.sql)
+            && is_set_fk_checks_on(&s.sql))
+            || (tolerant_mode
+                && matches!(engine, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb)
+                && is_bare_transaction_control(&s.sql))
         {
             executed += 1;
+            update_import_progress(progress, |p| {
+                p.processed_items += 1;
+                p.executed_items += 1;
+                if let Some(tp) = p.tables.get_mut(t_idx) {
+                    tp.executed_statements += 1;
+                    let done = tp.executed_statements + tp.skipped_statements + tp.failed_statements;
+                    if done >= tp.total_statements {
+                        tp.status = if tp.failed_statements > 0 { "error".into() } else { "done".into() };
+                    }
+                }
+            });
             continue;
         }
 
@@ -1154,12 +1404,60 @@ pub(crate) async fn execute_resilient_sql_statements(
             touched_set.insert(tbl);
         }
 
-        match session
+        if replace_existing_tables {
+            if let Some(target_ident) = extract_create_table_target(&s.sql) {
+                let drop_sql = match engine {
+                    DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => {
+                        format!("DROP TABLE IF EXISTS {} CASCADE", target_ident)
+                    }
+                    _ => format!("DROP TABLE IF EXISTS {}", target_ident),
+                };
+                if let Some(store) = logger {
+                    store.append_log(
+                        "INFO",
+                        "import",
+                        conn_name,
+                        &format!("Replace table: {}", drop_sql),
+                    );
+                }
+                let _ = session
+                    .driver_session
+                    .execute_query(&drop_sql, opts, cancel_token.clone())
+                    .await;
+            }
+        }
+
+        let mut should_break = false;
+        let exec_res = match session
             .driver_session
-            .execute_query(&s.sql, opts, CancellationToken::new())
+            .execute_query(&s.sql, opts, cancel_token.clone())
             .await
         {
-            Ok(_) => executed += 1,
+            Ok(v) => Ok(v),
+            Err(e)
+                if !cancel_token.is_cancelled()
+                    && matches!(engine, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb)
+                    && e.message
+                        .to_lowercase()
+                        .contains("current transaction is aborted") =>
+            {
+                let _ = session
+                    .driver_session
+                    .execute_query("ROLLBACK", opts, cancel_token.clone())
+                    .await;
+                session
+                    .driver_session
+                    .execute_query(&s.sql, opts, cancel_token.clone())
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+
+        match exec_res {
+            Ok(_) => {
+                executed += 1;
+                stmt_outcome = 0;
+            }
             Err(e) => {
                 let mut recovered = false;
                 if tolerant_mode || disable_fk_checks {
@@ -1200,12 +1498,46 @@ pub(crate) async fn execute_resilient_sql_statements(
                                     .is_ok()
                                 {
                                     executed += 1;
+                                    stmt_outcome = 0;
+                                    if let Some(store) = logger {
+                                        if logged_notices < 25 {
+                                            store.append_log(
+                                                "WARN",
+                                                "import",
+                                                conn_name,
+                                                &format!(
+                                                    "Statement #{} auto-healed ({}): {}",
+                                                    idx + 1,
+                                                    notice.category,
+                                                    notice.message
+                                                ),
+                                            );
+                                            logged_notices += 1;
+                                        }
+                                    }
                                     notices.push(notice);
                                     recovered = true;
                                 }
                             }
                             None => {
                                 skipped += 1;
+                                stmt_outcome = 1;
+                                if let Some(store) = logger {
+                                    if logged_notices < 25 {
+                                        store.append_log(
+                                            "WARN",
+                                            "import",
+                                            conn_name,
+                                            &format!(
+                                                "Statement #{} skipped ({}): {}",
+                                                idx + 1,
+                                                notice.category,
+                                                notice.message
+                                            ),
+                                        );
+                                        logged_notices += 1;
+                                    }
+                                }
                                 notices.push(notice);
                                 recovered = true;
                             }
@@ -1214,19 +1546,74 @@ pub(crate) async fn execute_resilient_sql_statements(
                 }
 
                 if !recovered {
+                    stmt_outcome = 2;
+                    if let Some(store) = logger {
+                        if logged_errors < 25 {
+                            store.append_log(
+                                "ERROR",
+                                "import",
+                                conn_name,
+                                &format!("Statement #{} failed: {}", idx + 1, e.message),
+                            );
+                            logged_errors += 1;
+                        }
+                    }
                     errors.push(ImportRowError {
                         row_number: idx + 1,
                         reason: e.message,
                     });
                     if abort_on_error {
-                        break;
+                        aborted_on_error = true;
+                        if let Some(store) = logger {
+                            store.append_log(
+                                "ERROR",
+                                "import",
+                                conn_name,
+                                &format!(
+                                    "SQL import dihentikan otomatis karena error pada statement #{}",
+                                    idx + 1
+                                ),
+                            );
+                        }
+                        should_break = true;
                     }
                 }
             }
         }
+
+        update_import_progress(progress, |p| {
+            p.processed_items += 1;
+            match stmt_outcome {
+                0 => p.executed_items += 1,
+                1 => p.skipped_items += 1,
+                _ => p.failed_items += 1,
+            }
+            if let Some(tp) = p.tables.get_mut(t_idx) {
+                match stmt_outcome {
+                    0 => tp.executed_statements += 1,
+                    1 => tp.skipped_statements += 1,
+                    _ => tp.failed_statements += 1,
+                }
+                let done = tp.executed_statements + tp.skipped_statements + tp.failed_statements;
+                if done >= tp.total_statements {
+                    tp.status = if tp.failed_statements > 0 {
+                        "error".into()
+                    } else {
+                        "done".into()
+                    };
+                }
+            }
+        });
+
+        if should_break {
+            break;
+        }
     }
 
-    if disable_fk_checks || tolerant_mode {
+    if !was_cancelled && !aborted_on_error && (disable_fk_checks || tolerant_mode) {
+        update_import_progress(progress, |p| {
+            p.phase = "auditing".into();
+        });
         let touched_list: Vec<String> = touched_set.into_iter().collect();
         let fk_notices = audit_missing_fk_references(
             session,
@@ -1240,7 +1627,46 @@ pub(crate) async fn execute_resilient_sql_statements(
         notices.extend(fk_notices);
     }
 
+    update_import_progress(progress, |p| {
+        p.phase = "restoring".into();
+    });
     restore_import_session(session, engine, opts, &sess_state).await;
+
+    update_import_progress(progress, |p| {
+        p.phase = if was_cancelled {
+            "cancelled".into()
+        } else if aborted_on_error {
+            "error".into()
+        } else {
+            "done".into()
+        };
+        p.finished = true;
+        for tp in &mut p.tables {
+            if tp.status == "running" {
+                tp.status = if tp.failed_statements > 0 {
+                    "error".into()
+                } else {
+                    "done".into()
+                };
+            }
+        }
+    });
+
+    if let Some(store) = logger {
+        let level = if errors.is_empty() { "INFO" } else { "WARN" };
+        store.append_log(
+            level,
+            "import",
+            conn_name,
+            &format!(
+                "SQL import finished: {}/{} executed, {} skipped, {} failed",
+                executed,
+                total,
+                skipped,
+                errors.len()
+            ),
+        );
+    }
 
     (executed, skipped, errors, notices)
 }
@@ -1248,6 +1674,9 @@ pub(crate) async fn execute_resilient_sql_statements(
 pub async fn execute_data_import(
     session: &ManagedSession,
     req: &ImportExecuteRequest,
+    logger: Option<&crate::storage::LocalStore>,
+    progress: Option<(&ImportProgressMap, &str)>,
+    cancel_token: CancellationToken,
 ) -> AppResult<ImportExecutionReport> {
     if session.profile.read_only && !req.preview_only {
         return Err(AppError::new(
@@ -1261,6 +1690,12 @@ pub async fn execute_data_import(
 
     // SQL script import shortcut
     if req.source.format.eq_ignore_ascii_case("sql") {
+        if !req.preview_only {
+            update_import_progress(progress, |p| {
+                p.phase = "parsing".into();
+                p.finished = false;
+            });
+        }
         let bytes = resolve_source_bytes(&req.source).await?;
         let text = String::from_utf8_lossy(&bytes).to_string();
         let stmts = split_sql_statements(&text);
@@ -1296,7 +1731,11 @@ pub async fn execute_data_import(
             req.target_schema.as_deref(),
             req.disable_fk_checks,
             req.tolerant_mode,
+            req.replace_existing_tables,
             req.error_policy == "abort",
+            logger,
+            progress,
+            cancel_token,
         )
         .await;
 
@@ -1350,6 +1789,15 @@ pub async fn execute_data_import(
     };
 
     let mut preview_stmts = Vec::new();
+    if req.replace_existing_tables && req.create_table_if_new {
+        let drop_sql = match engine {
+            DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => {
+                format!("DROP TABLE IF EXISTS {} CASCADE;", fq_table)
+            }
+            _ => format!("DROP TABLE IF EXISTS {};", fq_table),
+        };
+        preview_stmts.push(drop_sql);
+    }
     if req.create_table_if_new {
         let create_spec = CreateTableSpec {
             database: req.target_database.clone(),
@@ -1380,7 +1828,7 @@ pub async fn execute_data_import(
         preview_stmts.extend(generate_create_table_ddl(&create_spec, engine)?);
     }
 
-    if req.strategy == "truncate_insert" {
+    if req.strategy == "truncate_insert" || (req.replace_existing_tables && !req.create_table_if_new) {
         let trunc_sql = if engine == DatabaseEngine::Sqlite {
             format!("DELETE FROM {};", fq_table)
         } else {
@@ -1562,7 +2010,47 @@ pub async fn execute_data_import(
 
     let mut inserted_rows = 0usize;
     let mut duplicate_skipped_rows = 0usize;
+    let total_valid = valid_rows.len();
+    update_import_progress(progress, |p| {
+        p.phase = "importing".into();
+        p.current_table = Some(tref.table.clone());
+        p.total_items = total_valid;
+        p.processed_items = 0;
+        p.executed_items = 0;
+        p.skipped_items = 0;
+        p.failed_items = 0;
+        p.tables = vec![ImportTableProgress {
+            name: tref.table.clone(),
+            status: "running".into(),
+            total_statements: total_valid,
+            executed_statements: 0,
+            skipped_statements: 0,
+            failed_statements: 0,
+        }];
+        p.finished = false;
+    });
+
     for chunk in valid_rows.chunks(batch_size) {
+        if cancel_token.is_cancelled() {
+            if let Some(store) = logger {
+                store.append_log(
+                    "WARN",
+                    "import",
+                    Some(session.profile.name.as_str()),
+                    &format!("Data import dihentikan oleh pengguna ({} baris masuk).", inserted_rows),
+                );
+            }
+            notices.push(ImportDataNotice {
+                severity: "warning".into(),
+                category: "schema_adjusted".into(),
+                table: Some(tref.table.clone()),
+                column: None,
+                affected_count: total_valid.saturating_sub(inserted_rows),
+                message: "Impor dihentikan oleh pengguna sebelum selesai.".into(),
+                detail: None,
+            });
+            break;
+        }
         let vals: Vec<Vec<serde_json::Value>> = chunk.iter().map(|(_, r)| r.clone()).collect();
         let batch_sql = build_batch_insert_sql(
             &fq_table,
@@ -1574,7 +2062,7 @@ pub async fn execute_data_import(
         );
         match session
             .driver_session
-            .execute_query(&batch_sql, &opts, CancellationToken::new())
+            .execute_query(&batch_sql, &opts, cancel_token.clone())
             .await
         {
             Ok(res) => {
@@ -1631,12 +2119,38 @@ pub async fn execute_data_import(
                                 row_number: *row_no,
                                 reason: row_e.message,
                             });
+                            if req.error_policy == "abort" {
+                                break;
+                            }
                         }
                     }
                 }
+                if req.error_policy == "abort" && !errors.is_empty() {
+                    break;
+                }
             }
         }
+        let processed_so_far = (inserted_rows + duplicate_skipped_rows + errors.len()).min(total_valid);
+        update_import_progress(progress, |p| {
+            p.processed_items = processed_so_far;
+            p.executed_items = inserted_rows;
+            p.skipped_items = duplicate_skipped_rows;
+            p.failed_items = errors.len();
+            if let Some(tp) = p.tables.first_mut() {
+                tp.executed_statements = inserted_rows;
+                tp.skipped_statements = duplicate_skipped_rows;
+                tp.failed_statements = errors.len();
+            }
+        });
     }
+
+    update_import_progress(progress, |p| {
+        p.phase = "done".into();
+        p.finished = true;
+        if let Some(tp) = p.tables.first_mut() {
+            tp.status = if tp.failed_statements > 0 { "error".into() } else { "done".into() };
+        }
+    });
 
     if duplicate_skipped_rows > 0 {
         notices.push(ImportDataNotice {

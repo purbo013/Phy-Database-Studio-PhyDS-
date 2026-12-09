@@ -34,13 +34,14 @@ use crate::models::{
     DataPreviewRequest, DatabaseEngine, DatabaseItem, DbUserInfo, ErdDiagramData, ExportScope,
     FilterGroup, ForeignKeyRelation, ImportColumnMapping, ImportExecuteRequest,
     ImportExecutionReport, ImportMappingTemplate, ImportPreviewRequest, ImportPreviewResponse,
-    IndexInfo, LogEntry, NativeToolStatus, PrivilegeChangeSpec, QueryExecutionResponse,
+    ImportProgressSnapshot, IndexInfo, LogEntry, NativeToolStatus, PrivilegeChangeSpec,
+    QueryExecutionResponse,
     QueryHistoryEntry, QueryOptions, RestoreRequest, RestoreResult, RichExportRequest,
     RichExportResult, RiskAnalysis, RiskLevel, SavedQuery, SchemaCompareRequest,
     SchemaCompareResult, SchemaExportOptions, SchemaItem, SchemaObjects, ServerInfo,
     ServerMonitorSnapshot, SqlSnippet, SyncExecutionRequest, SyncExecutionResult, TableRef,
     TableStructure, UserAccountSpec, DataTransferRequest, DataTransferResult, TransferPreviewRequest,
-    TransferPreviewResult, WorkspaceSession,
+    TransferPreviewResult, TransferProgressSnapshot, WorkspaceSession,
 };
 use crate::query::{
     analyze_sql_risk, build_where_clause, generate_crud_statements, json_value_to_sql_literal,
@@ -56,6 +57,298 @@ pub struct AppState {
     pub vault: CredentialVault,
     pub sessions: Arc<SessionManager>,
     pub cancel_registry: QueryCancelRegistry,
+    pub import_progress: std::sync::Mutex<std::collections::HashMap<String, ImportProgressSnapshot>>,
+    pub transfer_progress: std::sync::Mutex<std::collections::HashMap<String, TransferProgressSnapshot>>,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingFkEdge {
+    child_schema: Option<String>,
+    child_table: String,
+    child_col: String,
+    parent_schema: Option<String>,
+    parent_table: String,
+    parent_col: String,
+}
+
+async fn load_database_fk_edges(
+    session: &crate::connection::ManagedSession,
+    database: Option<&str>,
+) -> Vec<IncomingFkEdge> {
+    let engine = session.profile.engine;
+    let opts = QueryOptions {
+        database: database.map(|s| s.to_string()),
+        limit: None,
+        timeout_secs: Some(30),
+        confirmed_destructive: false,
+        explain: false,
+        explain_analyze: false,
+    };
+
+    let sql = match engine {
+        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => {
+            r#"
+            SELECT
+                cn.nspname AS child_schema,
+                c.relname AS child_table,
+                ca.attname AS child_col,
+                pn.nspname AS parent_schema,
+                p.relname AS parent_table,
+                pa.attname AS parent_col
+            FROM pg_constraint con
+            JOIN pg_class c ON c.oid = con.conrelid
+            JOIN pg_namespace cn ON cn.oid = c.relnamespace
+            JOIN pg_class p ON p.oid = con.confrelid
+            JOIN pg_namespace pn ON pn.oid = p.relnamespace
+            JOIN unnest(con.conkey) WITH ORDINALITY AS ck(attnum, ord) ON true
+            JOIN unnest(con.confkey) WITH ORDINALITY AS pk(attnum, ord) ON pk.ord = ck.ord
+            JOIN pg_attribute ca ON ca.attrelid = c.oid AND ca.attnum = ck.attnum
+            JOIN pg_attribute pa ON pa.attrelid = p.oid AND pa.attnum = pk.attnum
+            WHERE con.contype = 'f'
+            "#
+            .to_string()
+        }
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            let db_filter = database
+                .map(|d| format!("'{}'", d.replace('\'', "''")))
+                .unwrap_or_else(|| "DATABASE()".to_string());
+            format!(
+                r#"
+                SELECT
+                    TABLE_SCHEMA AS child_schema,
+                    TABLE_NAME AS child_table,
+                    COLUMN_NAME AS child_col,
+                    REFERENCED_TABLE_SCHEMA AS parent_schema,
+                    REFERENCED_TABLE_NAME AS parent_table,
+                    REFERENCED_COLUMN_NAME AS parent_col
+                FROM information_schema.KEY_COLUMN_USAGE
+                WHERE REFERENCED_TABLE_NAME IS NOT NULL
+                  AND TABLE_SCHEMA = {}
+                "#,
+                db_filter
+            )
+        }
+        DatabaseEngine::Mssql => {
+            r#"
+            SELECT
+                cs.name AS child_schema,
+                ct.name AS child_table,
+                cc.name AS child_col,
+                ps.name AS parent_schema,
+                pt.name AS parent_table,
+                pc.name AS parent_col
+            FROM sys.foreign_key_columns fkc
+            JOIN sys.tables ct ON ct.object_id = fkc.parent_object_id
+            JOIN sys.schemas cs ON cs.schema_id = ct.schema_id
+            JOIN sys.columns cc ON cc.object_id = ct.object_id AND cc.column_id = fkc.parent_column_id
+            JOIN sys.tables pt ON pt.object_id = fkc.referenced_object_id
+            JOIN sys.schemas ps ON ps.schema_id = pt.schema_id
+            JOIN sys.columns pc ON pc.object_id = pt.object_id AND pc.column_id = fkc.referenced_column_id
+            "#
+            .to_string()
+        }
+        DatabaseEngine::Sqlite => return Vec::new(),
+    };
+
+    let Ok(res) = session
+        .driver_session
+        .execute_query(&sql, &opts, tokio_util::sync::CancellationToken::new())
+        .await
+    else {
+        return Vec::new();
+    };
+    let Some(first) = res.first() else {
+        return Vec::new();
+    };
+
+    let mut edges = Vec::new();
+    for row in &first.rows {
+        let s = |idx: usize| -> Option<String> {
+            row.get(idx).and_then(|v| v.as_str()).map(|x| x.to_string())
+        };
+        if let (Some(ct), Some(cc), Some(pt), Some(pc)) = (s(1), s(2), s(4), s(5)) {
+            edges.push(IncomingFkEdge {
+                child_schema: s(0),
+                child_table: ct,
+                child_col: cc,
+                parent_schema: s(3),
+                parent_table: pt,
+                parent_col: pc,
+            });
+        }
+    }
+    edges
+}
+
+fn qualify_cascade_table(
+    engine: DatabaseEngine,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
+    match schema.filter(|s| !s.trim().is_empty()) {
+        Some(sch) => format!("{}.{}", quote_ident(sch, engine), quote_ident(table, engine)),
+        None => quote_ident(table, engine),
+    }
+}
+
+fn collect_cascade_deletes(
+    engine: DatabaseEngine,
+    parent_schema: Option<&str>,
+    parent_table: &str,
+    parent_where: &str,
+    edges: &[IncomingFkEdge],
+    active_stack: &mut std::collections::HashSet<String>,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth >= 6 || out.len() >= 200 {
+        return;
+    }
+    let parent_fq = qualify_cascade_table(engine, parent_schema, parent_table);
+    let parent_node_key = format!(
+        "{}::{}",
+        parent_schema.unwrap_or("").to_lowercase(),
+        parent_table.to_lowercase()
+    );
+    if !active_stack.insert(parent_node_key.clone()) {
+        return;
+    }
+
+    for edge in edges {
+        if out.len() >= 200 {
+            break;
+        }
+        let same_table = edge.parent_table.eq_ignore_ascii_case(parent_table);
+        let same_schema = match (edge.parent_schema.as_deref(), parent_schema) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        };
+        if !same_table || !same_schema {
+            continue;
+        }
+
+        let child_fq = qualify_cascade_table(engine, edge.child_schema.as_deref(), &edge.child_table);
+        let is_self_ref = edge.child_table.eq_ignore_ascii_case(parent_table)
+            && edge
+                .child_schema
+                .as_deref()
+                .map(|cs| parent_schema.map(|ps| cs.eq_ignore_ascii_case(ps)).unwrap_or(true))
+                .unwrap_or(true);
+        if is_self_ref {
+            // Break self-referencing FK by nulling the reference on rows pointing to deleted rows
+            let stmt = format!(
+                "UPDATE {} SET {} = NULL WHERE {} IN (SELECT {} FROM {} WHERE {});",
+                child_fq,
+                quote_ident(&edge.child_col, engine),
+                quote_ident(&edge.child_col, engine),
+                quote_ident(&edge.parent_col, engine),
+                parent_fq,
+                parent_where
+            );
+            if !out.contains(&stmt) {
+                out.push(stmt);
+            }
+            continue;
+        }
+
+        let child_node_key = format!(
+            "{}::{}",
+            edge.child_schema.as_deref().unwrap_or("").to_lowercase(),
+            edge.child_table.to_lowercase()
+        );
+        if active_stack.contains(&child_node_key) {
+            continue;
+        }
+
+        let child_where = format!(
+            "{} IN (SELECT {} FROM {} WHERE {})",
+            quote_ident(&edge.child_col, engine),
+            quote_ident(&edge.parent_col, engine),
+            parent_fq,
+            parent_where
+        );
+
+        // Recurse into grandchildren FIRST (bottom-up delete order)
+        collect_cascade_deletes(
+            engine,
+            edge.child_schema.as_deref(),
+            &edge.child_table,
+            &child_where,
+            edges,
+            active_stack,
+            depth + 1,
+            out,
+        );
+
+        let stmt = format!("DELETE FROM {} WHERE {};", child_fq, child_where);
+        if !out.contains(&stmt) {
+            out.push(stmt);
+        }
+    }
+
+    active_stack.remove(&parent_node_key);
+}
+
+async fn build_cascade_delete_statements(
+    session: &crate::connection::ManagedSession,
+    request: &CrudBatchRequest,
+) -> Vec<String> {
+    if !request.cascade_delete {
+        return Vec::new();
+    }
+    let engine = session.profile.engine;
+    let mut row_predicates = Vec::new();
+    for m in &request.mutations {
+        if let crate::models::RowMutation::Delete { keys } = m {
+            if keys.is_empty() {
+                continue;
+            }
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|(k, v)| {
+                    if v.is_null() {
+                        format!("{} IS NULL", quote_ident(k, engine))
+                    } else {
+                        format!(
+                            "{} = {}",
+                            quote_ident(k, engine),
+                            json_value_to_sql_literal(v)
+                        )
+                    }
+                })
+                .collect();
+            row_predicates.push(format!("({})", parts.join(" AND ")));
+        }
+    }
+    if row_predicates.is_empty() {
+        return Vec::new();
+    }
+    let combined_where = row_predicates.join(" OR ");
+    let edges = load_database_fk_edges(session, request.table.database.as_deref()).await;
+    if edges.is_empty() {
+        return Vec::new();
+    }
+
+    let parent_schema = request.table.schema.as_deref().or_else(|| {
+        if matches!(engine, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb) {
+            Some("public")
+        } else {
+            None
+        }
+    });
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    collect_cascade_deletes(
+        engine,
+        parent_schema,
+        &request.table.table,
+        &combined_where,
+        &edges,
+        &mut visited,
+        0,
+        &mut out,
+    );
+    out
 }
 
 impl AppState {
@@ -71,7 +364,16 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let token = self.cancel_registry.register(&job_id, &request.target_session_id);
-        let result = execute_transfer(&src, &tgt, &request, &job_id, token).await;
+        let result = execute_transfer(
+            &src,
+            &tgt,
+            &request,
+            &job_id,
+            token,
+            Some(&self.store),
+            Some(&self.transfer_progress),
+        )
+        .await;
         self.cancel_registry.remove(&job_id);
         match &result {
             Ok(r) => self.store.append_log(
@@ -219,7 +521,20 @@ impl AppState {
             .driver_session
             .get_table_structure(&request.table)
             .await?;
-        let stmts = generate_crud_statements(&request, &structure, session.profile.engine)?;
+        let mut stmts = build_cascade_delete_statements(&session, &request).await;
+        if !stmts.is_empty() {
+            self.store.append_log(
+                "WARN",
+                "crud",
+                Some(&session.profile.name),
+                &format!(
+                    "Cascade delete on '{}': deleting referencing child rows across {} statement(s)",
+                    request.table.table,
+                    stmts.len()
+                ),
+            );
+        }
+        stmts.extend(generate_crud_statements(&request, &structure, session.profile.engine)?);
         if stmts.is_empty() {
             return Ok(QueryExecutionResponse {
                 query_id: Uuid::new_v4().to_string(),
@@ -436,7 +751,7 @@ pub async fn dispatch_rpc_command(
         }
         "duplicate_connection_profile" => {
             let profile_id: String = arg_req(&args, "profileId")?;
-            to_json(state.store.duplicate_profile(&profile_id).await?)
+            to_json(state.store.duplicate_profile(&profile_id, &state.vault).await?)
         }
         "delete_connection_profile" => {
             let profile_id: String = arg_req(&args, "profileId")?;
@@ -462,6 +777,26 @@ pub async fn dispatch_rpc_command(
                     "ssh",
                     Some(&input.name),
                     &format!("SSH test failed: {}", err.message),
+                ),
+            }
+            to_json(res?)
+        }
+        "detect_vpn_tools" => to_json(crate::vpn::detect_vpn_tools()),
+        "test_vpn_config" => {
+            let input: ConnectionInput = arg_req(&args, "input")?;
+            let res = state.sessions.test_draft_vpn(&input, &state.vault).await;
+            match &res {
+                Ok(ok) => state.store.append_log(
+                    "INFO",
+                    "vpn",
+                    Some(&input.name),
+                    &format!("Local VPN/Proxy test succeeded ({} in {} ms)", ok.endpoint, ok.latency_ms),
+                ),
+                Err(err) => state.store.append_log(
+                    "ERROR",
+                    "vpn",
+                    Some(&input.name),
+                    &format!("Local VPN/Proxy test failed: {}", err.message),
                 ),
             }
             to_json(res?)
@@ -516,7 +851,11 @@ pub async fn dispatch_rpc_command(
         "list_databases" => {
             let session_id: String = arg_req(&args, "sessionId")?;
             let session = state.sessions.get_session(&session_id).await?;
-            to_json(session.driver_session.list_databases().await?)
+            let dbs = session.driver_session.list_databases().await?;
+            to_json(filter_databases_by_default(
+                dbs,
+                session.profile.default_database.as_deref(),
+            ))
         }
         "list_schemas" => {
             let session_id: String = arg_req(&args, "sessionId")?;
@@ -726,6 +1065,16 @@ pub async fn dispatch_rpc_command(
             to_json(state.store.save_settings(&settings).await?)
         }
         "list_app_logs" => to_json(state.store.list_logs()),
+        "append_app_log" => {
+            let level: String = arg_req(&args, "level")?;
+            let module: String = arg_req(&args, "module")?;
+            let connection_name: Option<String> = arg_opt(&args, "connectionName")?;
+            let message: String = arg_req(&args, "message")?;
+            state
+                .store
+                .append_log(&level, &module, connection_name.as_deref(), &message);
+            Ok(Value::Null)
+        }
         "clear_app_logs" => {
             state.store.clear_logs();
             Ok(Value::Null)
@@ -835,7 +1184,30 @@ pub async fn dispatch_rpc_command(
             let session_id: String = arg_req(&args, "sessionId")?;
             let request: ImportExecuteRequest = arg_req(&args, "request")?;
             let session = state.sessions.get_session(&session_id).await?;
-            let res = exec_import_impl(&session, &request).await?;
+            let job_id_opt = request
+                .job_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && !request.preview_only)
+                .map(|s| s.to_string());
+            let cancel_token = match &job_id_opt {
+                Some(jid) => state.cancel_registry.register(jid, &session_id),
+                None => tokio_util::sync::CancellationToken::new(),
+            };
+            let progress_ref = job_id_opt
+                .as_deref()
+                .map(|jid| (&state.import_progress, jid));
+            let res = exec_import_impl(
+                &session,
+                &request,
+                Some(&state.store),
+                progress_ref,
+                cancel_token,
+            )
+            .await;
+            if let Some(jid) = &job_id_opt {
+                state.cancel_registry.remove(jid);
+            }
+            let res = res?;
             if !request.preview_only {
                 state.store.append_log(
                     "INFO",
@@ -848,6 +1220,19 @@ pub async fn dispatch_rpc_command(
                 );
             }
             to_json(res)
+        }
+        "cancel_data_import" => {
+            let job_id: String = arg_req(&args, "jobId")?;
+            to_json(state.cancel_registry.cancel(&job_id).is_some())
+        }
+        "get_import_progress" => {
+            let job_id: String = arg_req(&args, "jobId")?;
+            let snap = state
+                .import_progress
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&job_id).cloned());
+            to_json(snap)
         }
         "list_import_templates" => to_json(state.store.list_import_templates().await?),
         "save_import_template" => {
@@ -961,6 +1346,15 @@ pub async fn dispatch_rpc_command(
             let job_id: String = arg_req(&args, "jobId")?;
             to_json(state.cancel_registry.cancel(&job_id).is_some())
         }
+        "get_transfer_progress" => {
+            let job_id: String = arg_req(&args, "jobId")?;
+            let snap = state
+                .transfer_progress
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&job_id).cloned());
+            to_json(snap)
+        }
         "list_workspace_sessions" => to_json(state.store.list_workspace_sessions().await?),
         "save_workspace_session" => {
             let name: String = arg_req(&args, "name")?;
@@ -1025,7 +1419,7 @@ pub async fn duplicate_connection_profile(
     state: State<'_, Arc<AppState>>,
     profile_id: String,
 ) -> AppResult<ConnectionProfile> {
-    state.store.duplicate_profile(&profile_id).await
+    state.store.duplicate_profile(&profile_id, &state.vault).await
 }
 
 #[tauri::command]
@@ -1046,6 +1440,19 @@ pub async fn test_ssh_config(
     input: ConnectionInput,
 ) -> AppResult<SshTestResult> {
     state.sessions.test_draft_ssh(&input, &state.vault).await
+}
+
+#[tauri::command]
+pub async fn detect_vpn_tools() -> AppResult<crate::vpn::VpnToolsDetection> {
+    Ok(crate::vpn::detect_vpn_tools())
+}
+
+#[tauri::command]
+pub async fn test_vpn_config(
+    state: State<'_, Arc<AppState>>,
+    input: ConnectionInput,
+) -> AppResult<crate::vpn::VpnTestResult> {
+    state.sessions.test_draft_vpn(&input, &state.vault).await
 }
 
 #[tauri::command]
@@ -1088,13 +1495,33 @@ pub async fn list_active_sessions(
     Ok(state.sessions.list_active_sessions().await)
 }
 
+fn filter_databases_by_default(
+    dbs: Vec<DatabaseItem>,
+    default_database: Option<&str>,
+) -> Vec<DatabaseItem> {
+    let Some(target) = default_database.map(str::trim).filter(|s| !s.is_empty()) else {
+        return dbs;
+    };
+    let exact: Vec<DatabaseItem> = dbs.iter().filter(|d| d.name == target).cloned().collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    dbs.into_iter()
+        .filter(|d| d.name.eq_ignore_ascii_case(target))
+        .collect()
+}
+
 #[tauri::command]
 pub async fn list_databases(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> AppResult<Vec<DatabaseItem>> {
     let session = state.sessions.get_session(&session_id).await?;
-    session.driver_session.list_databases().await
+    let dbs = session.driver_session.list_databases().await?;
+    Ok(filter_databases_by_default(
+        dbs,
+        session.profile.default_database.as_deref(),
+    ))
 }
 
 #[tauri::command]
@@ -1396,6 +1823,20 @@ pub async fn save_app_settings(
 #[tauri::command]
 pub async fn list_app_logs(state: State<'_, Arc<AppState>>) -> AppResult<Vec<LogEntry>> {
     Ok(state.store.list_logs())
+}
+
+#[tauri::command]
+pub async fn append_app_log(
+    state: State<'_, Arc<AppState>>,
+    level: String,
+    module: String,
+    connection_name: Option<String>,
+    message: String,
+) -> AppResult<()> {
+    state
+        .store
+        .append_log(&level, &module, connection_name.as_deref(), &message);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1752,7 +2193,78 @@ pub async fn execute_data_import(
     request: ImportExecuteRequest,
 ) -> AppResult<ImportExecutionReport> {
     let session = state.sessions.get_session(&session_id).await?;
-    exec_import_impl(&session, &request).await
+    let job_id_opt = request
+        .job_id
+        .as_deref()
+        .filter(|s| !s.is_empty() && !request.preview_only)
+        .map(|s| s.to_string());
+    let cancel_token = match &job_id_opt {
+        Some(jid) => state.cancel_registry.register(jid, &session_id),
+        None => tokio_util::sync::CancellationToken::new(),
+    };
+    let progress_ref = job_id_opt
+        .as_deref()
+        .map(|jid| (&state.import_progress, jid));
+    let res = exec_import_impl(
+        &session,
+        &request,
+        Some(&state.store),
+        progress_ref,
+        cancel_token,
+    )
+    .await;
+    if let Some(jid) = &job_id_opt {
+        state.cancel_registry.remove(jid);
+    }
+    match &res {
+        Ok(report) if !request.preview_only => {
+            let level = if report.failed_rows > 0 { "WARN" } else { "INFO" };
+            state.store.append_log(
+                level,
+                "import",
+                Some(&session.profile.name),
+                &format!(
+                    "Imported {} item(s) into '{}' ({} skipped, {} failed, {}ms)",
+                    report.inserted_rows,
+                    request.target_table,
+                    report.skipped_rows,
+                    report.failed_rows,
+                    report.duration_ms
+                ),
+            );
+        }
+        Err(e) => {
+            state.store.append_log(
+                "ERROR",
+                "import",
+                Some(&session.profile.name),
+                &format!("Data import failed: {}", e.message),
+            );
+        }
+        _ => {}
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn cancel_data_import(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> AppResult<bool> {
+    Ok(state.cancel_registry.cancel(&job_id).is_some())
+}
+
+#[tauri::command]
+pub async fn get_import_progress(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> AppResult<Option<ImportProgressSnapshot>> {
+    let snap = state
+        .import_progress
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&job_id).cloned());
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1902,6 +2414,19 @@ pub async fn cancel_data_transfer(
 }
 
 #[tauri::command]
+pub async fn get_transfer_progress(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> AppResult<Option<TransferProgressSnapshot>> {
+    let snap = state
+        .transfer_progress
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&job_id).cloned());
+    Ok(snap)
+}
+
+#[tauri::command]
 pub async fn list_workspace_sessions(
     state: State<'_, Arc<AppState>>,
 ) -> AppResult<Vec<WorkspaceSession>> {
@@ -1981,6 +2506,12 @@ async fn export_connections_encrypted_internal(
         let http_tunnel_secret = state
             .vault
             .get_secret(&p.id, crate::security::SecretKind::HttpTunnelSecret)?;
+        let vpn_secret = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::VpnSecret)?;
+        let vpn_config_text = state
+            .vault
+            .get_secret(&p.id, crate::security::SecretKind::VpnConfigText)?;
 
         let group_name = p
             .group_id
@@ -2019,6 +2550,9 @@ async fn export_connections_encrypted_internal(
                 jump_secret,
                 http_tunnel: Some(p.http_tunnel),
                 http_tunnel_secret,
+                vpn: Some(p.vpn),
+                vpn_secret,
+                vpn_config_text,
                 options: Some(p.options),
             },
         });
@@ -2146,4 +2680,34 @@ pub fn generate_http_tunnel_script(
     existing_secret_hex: Option<String>,
 ) -> AppResult<crate::http_tunnel::GeneratedHttpTunnelScript> {
     crate::http_tunnel::generate_php_tunnel_script(existing_secret_hex.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_databases_by_default;
+    use crate::models::DatabaseItem;
+
+    fn db(name: &str) -> DatabaseItem {
+        DatabaseItem {
+            name: name.to_string(),
+            size_bytes: None,
+            charset: None,
+        }
+    }
+
+    #[test]
+    fn test_filter_databases_by_default() {
+        let all = vec![db("postgres"), db("rtlhdb"), db("otherdb")];
+
+        assert_eq!(filter_databases_by_default(all.clone(), None).len(), 3);
+        assert_eq!(filter_databases_by_default(all.clone(), Some("   ")).len(), 3);
+
+        let exact = filter_databases_by_default(all.clone(), Some("rtlhdb"));
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].name, "rtlhdb");
+
+        let ci = filter_databases_by_default(all, Some("RTLHDB"));
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci[0].name, "rtlhdb");
+    }
 }

@@ -10,6 +10,7 @@
 //! * Nothing runs against a read-only target profile.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -20,7 +21,8 @@ use crate::error::{AppError, AppResult, ErrorCategory};
 use crate::models::{
     ColumnInfo, DataPreviewRequest, DataTransferMode, DataTransferRequest, DataTransferResult,
     DataTransferTableSpec, DatabaseEngine, QueryOptions, SortSpec, TableRef, TableTransferLog,
-    TableTransferPlan, TransferPreviewRequest, TransferPreviewResult, TypeMappingPreviewItem,
+    TableTransferPlan, TransferPreviewRequest, TransferPreviewResult, TransferProgressSnapshot,
+    TransferTableProgress, TypeMappingPreviewItem,
 };
 use crate::query::{qualified_table_name, quote_ident};
 
@@ -758,6 +760,21 @@ fn target_opts(db: &Option<String>) -> QueryOptions {
 
 const MAX_ROWS_PER_INSERT: usize = 500;
 
+pub type TransferProgressMap = Mutex<HashMap<String, TransferProgressSnapshot>>;
+
+fn update_transfer_progress(
+    progress: Option<(&TransferProgressMap, &str)>,
+    updater: impl FnOnce(&mut TransferProgressSnapshot),
+) {
+    if let Some((map, job_id)) = progress {
+        if let Ok(mut guard) = map.lock() {
+            if let Some(entry) = guard.get_mut(job_id) {
+                updater(entry);
+            }
+        }
+    }
+}
+
 async fn transfer_one(
     src: &ManagedSession,
     tgt: &ManagedSession,
@@ -766,6 +783,7 @@ async fn transfer_one(
     estimates: &HashMap<String, u64>,
     cancel: &CancellationToken,
     log: &mut TableTransferLog,
+    progress: Option<(&TransferProgressMap, &str, usize)>,
 ) -> AppResult<()> {
     let tgt_engine = tgt.profile.engine;
     let tp = plan_table(
@@ -956,6 +974,20 @@ async fn transfer_one(
                     }
                 }
             }
+
+            if let Some((map, jid, t_idx)) = progress {
+                update_transfer_progress(Some((map, jid)), |p| {
+                    if let Some(tp) = p.tables.get_mut(t_idx) {
+                        let prev = tp.rows_transferred;
+                        tp.rows_transferred = log.rows_transferred;
+                        tp.batches_failed = log.batches_failed;
+                        tp.error_summary = log.errors.last().cloned();
+                        if log.rows_transferred > prev {
+                            p.total_rows_transferred += log.rows_transferred - prev;
+                        }
+                    }
+                });
+            }
         }
 
         if (fetched as u32) < page_size {
@@ -973,6 +1005,8 @@ pub async fn execute_transfer(
     req: &DataTransferRequest,
     job_id: &str,
     cancel: CancellationToken,
+    logger: Option<&crate::storage::LocalStore>,
+    progress: Option<&TransferProgressMap>,
 ) -> AppResult<DataTransferResult> {
     if tgt.profile.read_only {
         return Err(AppError::new(
@@ -991,10 +1025,59 @@ pub async fn execute_transfer(
 
     let started = Instant::now();
     let estimates = row_estimates(src, &req.source_database, &req.source_schema).await;
+
+    if let Some(map) = progress {
+        let initial_tables: Vec<TransferTableProgress> = req
+            .tables
+            .iter()
+            .map(|spec| TransferTableProgress {
+                source_table: spec.source_table.clone(),
+                target_table: spec.target_table.clone(),
+                status: "pending".into(),
+                rows_transferred: 0,
+                estimated_rows: estimates.get(&spec.source_table).copied(),
+                batches_failed: 0,
+                error_summary: None,
+            })
+            .collect();
+        if let Ok(mut guard) = map.lock() {
+            guard.insert(
+                job_id.to_string(),
+                TransferProgressSnapshot {
+                    job_id: job_id.to_string(),
+                    current_table: None,
+                    total_tables: req.tables.len(),
+                    completed_tables: 0,
+                    succeeded_tables: 0,
+                    failed_tables: 0,
+                    total_rows_transferred: 0,
+                    tables: initial_tables,
+                    finished: false,
+                    cancelled: false,
+                },
+            );
+        }
+    }
+
+    if let Some(store) = logger {
+        store.append_log(
+            "INFO",
+            "transfer",
+            Some(&tgt.profile.name),
+            &format!(
+                "Transfer started: {} table(s) ({} -> {})",
+                req.tables.len(),
+                src.profile.name,
+                tgt.profile.name
+            ),
+        );
+    }
+
     let mut logs = Vec::with_capacity(req.tables.len());
     let mut cancelled = false;
+    let progress_ref = progress.map(|m| (m, job_id));
 
-    for spec in &req.tables {
+    for (t_idx, spec) in req.tables.iter().enumerate() {
         let t0 = Instant::now();
         let mut log = TableTransferLog {
             source_table: spec.source_table.clone(),
@@ -1010,12 +1093,26 @@ pub async fn execute_transfer(
         if cancel.is_cancelled() {
             log.status = "cancelled".into();
             log.duration_ms = 0;
+            update_transfer_progress(progress_ref, |p| {
+                p.cancelled = true;
+                if let Some(tp) = p.tables.get_mut(t_idx) {
+                    tp.status = "cancelled".into();
+                }
+            });
             logs.push(log);
             cancelled = true;
             continue;
         }
 
-        match transfer_one(src, tgt, req, spec, &estimates, &cancel, &mut log).await {
+        update_transfer_progress(progress_ref, |p| {
+            p.current_table = Some(spec.source_table.clone());
+            if let Some(tp) = p.tables.get_mut(t_idx) {
+                tp.status = "running".into();
+            }
+        });
+
+        let table_prog = progress.map(|m| (m, job_id, t_idx));
+        match transfer_one(src, tgt, req, spec, &estimates, &cancel, &mut log, table_prog).await {
             Ok(()) => {
                 if log.status == "cancelled" {
                     cancelled = true;
@@ -1029,12 +1126,76 @@ pub async fn execute_transfer(
             }
         }
         log.duration_ms = t0.elapsed().as_millis() as u64;
+
+        let final_status = log.status.clone();
+        let final_rows = log.rows_transferred;
+        let final_batches_failed = log.batches_failed;
+        let final_err = log.errors.first().cloned();
+        update_transfer_progress(progress_ref, |p| {
+            p.completed_tables += 1;
+            if final_status == "succeeded" {
+                p.succeeded_tables += 1;
+            } else if final_status == "failed" || final_status == "partial" {
+                p.failed_tables += 1;
+            }
+            if final_status == "cancelled" {
+                p.cancelled = true;
+            }
+            if let Some(tp) = p.tables.get_mut(t_idx) {
+                let prev = tp.rows_transferred;
+                tp.status = final_status.clone();
+                tp.rows_transferred = final_rows;
+                tp.batches_failed = final_batches_failed;
+                tp.error_summary = final_err.clone();
+                if final_rows > prev {
+                    p.total_rows_transferred += final_rows - prev;
+                }
+            }
+        });
+
+        if let Some(store) = logger {
+            let lvl = if log.status == "succeeded" {
+                "INFO"
+            } else if log.status == "failed" {
+                "ERROR"
+            } else {
+                "WARN"
+            };
+            let err_note = log
+                .errors
+                .first()
+                .map(|e| format!(" — {}", e))
+                .unwrap_or_default();
+            store.append_log(
+                lvl,
+                "transfer",
+                Some(&tgt.profile.name),
+                &format!(
+                    "Table {}/{} '{}' → '{}': {} ({} rows, {}ms){}",
+                    t_idx + 1,
+                    req.tables.len(),
+                    log.source_table,
+                    log.target_table,
+                    log.status.to_uppercase(),
+                    log.rows_transferred,
+                    log.duration_ms,
+                    err_note
+                ),
+            );
+        }
+
         let stop = log.status == "failed" && !req.continue_on_error;
         logs.push(log);
         if stop {
             break;
         }
     }
+
+    update_transfer_progress(progress_ref, |p| {
+        p.finished = true;
+        p.cancelled = cancelled;
+        p.current_table = None;
+    });
 
     Ok(DataTransferResult {
         job_id: job_id.to_string(),

@@ -11,11 +11,11 @@ use crate::error::{AppError, AppResult, ErrorCategory};
 use crate::models::{
     AppSettings, CompareProfile, ConnectionGroup, ConnectionInput, ConnectionProfile,
     DatabaseEngine, HttpTunnelConfig, ImportColumnMapping, ImportMappingTemplate, LogEntry, QueryHistoryEntry,
-    SavedQuery, SqlSnippet, SshAuthMethod, SshConfig, SslMode, WorkspaceSession,
+    SavedQuery, SqlSnippet, SshAuthMethod, SshConfig, SslMode, VpnConfig, WorkspaceSession,
 };
 use crate::security::{contains_sensitive_sql, redact_sensitive, CredentialVault, SecretKind};
 
-const MAX_LOG_ENTRIES: usize = 500;
+const MAX_LOG_ENTRIES: usize = 2000;
 
 pub struct LocalStore {
     pool: SqlitePool,
@@ -91,11 +91,14 @@ impl LocalStore {
                 notes TEXT,
                 ssh_json TEXT NOT NULL DEFAULT '{}',
                 http_tunnel_json TEXT NOT NULL DEFAULT '{}',
+                vpn_json TEXT NOT NULL DEFAULT '{}',
                 has_db_password INTEGER NOT NULL DEFAULT 0,
                 has_ssh_password INTEGER NOT NULL DEFAULT 0,
                 has_ssh_passphrase INTEGER NOT NULL DEFAULT 0,
                 has_jump_secret INTEGER NOT NULL DEFAULT 0,
                 has_http_tunnel_secret INTEGER NOT NULL DEFAULT 0,
+                has_vpn_secret INTEGER NOT NULL DEFAULT 0,
+                has_vpn_config_text INTEGER NOT NULL DEFAULT 0,
                 last_connected_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -326,6 +329,21 @@ impl LocalStore {
         )
         .execute(&self.pool)
         .await;
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN vpn_json TEXT NOT NULL DEFAULT '{}'",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN has_vpn_secret INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE connection_profiles ADD COLUMN has_vpn_config_text INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
 
         Ok(())
     }
@@ -508,6 +526,15 @@ impl LocalStore {
             .try_get::<i64, _>("has_http_tunnel_secret")
             .unwrap_or(0)
             != 0;
+        let vpn_json: String = row
+            .try_get("vpn_json")
+            .unwrap_or_else(|_| "{}".to_string());
+        let vpn: VpnConfig = serde_json::from_str(&vpn_json).unwrap_or_default();
+        let has_vpn_secret = row.try_get::<i64, _>("has_vpn_secret").unwrap_or(0) != 0;
+        let has_vpn_config_text = row
+            .try_get::<i64, _>("has_vpn_config_text")
+            .unwrap_or(0)
+            != 0;
 
         Ok(ConnectionProfile {
             id,
@@ -533,12 +560,15 @@ impl LocalStore {
             notes: row.try_get::<Option<String>, _>("notes").ok().flatten(),
             ssh,
             http_tunnel,
+            vpn,
             options,
             has_db_password: row.get::<i64, _>("has_db_password") != 0,
             has_ssh_password: row.get::<i64, _>("has_ssh_password") != 0,
             has_ssh_passphrase: row.get::<i64, _>("has_ssh_passphrase") != 0,
             has_jump_secret: row.get::<i64, _>("has_jump_secret") != 0,
             has_http_tunnel_secret,
+            has_vpn_secret,
+            has_vpn_config_text,
             last_connected_at: row.get("last_connected_at"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
@@ -626,6 +656,30 @@ impl LocalStore {
         let http_tunnel_json =
             serde_json::to_string(&http_tunnel).unwrap_or_else(|_| "{}".to_string());
 
+        let mut has_vpn_secret = existing.as_ref().map(|p| p.has_vpn_secret).unwrap_or(false);
+        if let Some(ref vsec) = input.vpn_secret {
+            if !vsec.is_empty() {
+                vault.set_secret(&profile_id, SecretKind::VpnSecret, vsec)?;
+                has_vpn_secret = true;
+            }
+        }
+        let mut has_vpn_config_text = existing
+            .as_ref()
+            .map(|p| p.has_vpn_config_text)
+            .unwrap_or(false);
+        if let Some(ref vcfg) = input.vpn_config_text {
+            if !vcfg.trim().is_empty() {
+                vault.set_secret(&profile_id, SecretKind::VpnConfigText, vcfg)?;
+                has_vpn_config_text = true;
+            }
+        }
+        let vpn = input
+            .vpn
+            .clone()
+            .or_else(|| existing.as_ref().map(|p| p.vpn.clone()))
+            .unwrap_or_default();
+        let vpn_json = serde_json::to_string(&vpn).unwrap_or_else(|_| "{}".to_string());
+
         let ssl_str = match input.ssl_mode {
             SslMode::Disable => "disable",
             SslMode::Prefer => "prefer",
@@ -653,9 +707,9 @@ impl LocalStore {
                 default_database, file_path, create_if_missing, ssl_mode, ssl_ca_cert_path,
                 charset, connect_timeout_secs, query_timeout_secs, read_only, confirm_destructive,
                 requires_vpn, notes,
-                ssh_json, http_tunnel_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret, has_http_tunnel_secret,
+                ssh_json, http_tunnel_json, vpn_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret, has_http_tunnel_secret, has_vpn_secret, has_vpn_config_text,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 group_id = excluded.group_id,
@@ -679,11 +733,14 @@ impl LocalStore {
                 notes = excluded.notes,
                 ssh_json = excluded.ssh_json,
                 http_tunnel_json = excluded.http_tunnel_json,
+                vpn_json = excluded.vpn_json,
                 has_db_password = excluded.has_db_password,
                 has_ssh_password = excluded.has_ssh_password,
                 has_ssh_passphrase = excluded.has_ssh_passphrase,
                 has_jump_secret = excluded.has_jump_secret,
                 has_http_tunnel_secret = excluded.has_http_tunnel_secret,
+                has_vpn_secret = excluded.has_vpn_secret,
+                has_vpn_config_text = excluded.has_vpn_config_text,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -710,11 +767,14 @@ impl LocalStore {
         .bind(&normalized_notes)
         .bind(&ssh_json)
         .bind(&http_tunnel_json)
+        .bind(&vpn_json)
         .bind(if has_db_password { 1_i64 } else { 0_i64 })
         .bind(if has_ssh_password { 1_i64 } else { 0_i64 })
         .bind(if has_ssh_passphrase { 1_i64 } else { 0_i64 })
         .bind(if has_jump_secret { 1_i64 } else { 0_i64 })
         .bind(if has_http_tunnel_secret { 1_i64 } else { 0_i64 })
+        .bind(if has_vpn_secret { 1_i64 } else { 0_i64 })
+        .bind(if has_vpn_config_text { 1_i64 } else { 0_i64 })
         .bind(&created_at)
         .bind(&now)
         .execute(&self.pool)
@@ -749,8 +809,13 @@ impl LocalStore {
         self.get_profile(&profile_id).await
     }
 
-    /// Duplicates a connection configuration WITHOUT copying secrets (per spec 4.4).
-    pub async fn duplicate_profile(&self, profile_id: &str) -> AppResult<ConnectionProfile> {
+    /// Duplicates a connection configuration including its options and vault secrets
+    /// (copied securely within the OS Credential Vault without persisting raw secrets to SQLite).
+    pub async fn duplicate_profile(
+        &self,
+        profile_id: &str,
+        vault: &CredentialVault,
+    ) -> AppResult<ConnectionProfile> {
         let orig = self.get_profile(profile_id).await?;
         let new_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -761,18 +826,61 @@ impl LocalStore {
             SslMode::VerifyCa => "verify_ca",
         };
         let ssh_json = serde_json::to_string(&orig.ssh).unwrap_or_else(|_| "{}".to_string());
+        let http_tunnel_json =
+            serde_json::to_string(&orig.http_tunnel).unwrap_or_else(|_| "{}".to_string());
+        let vpn_json = serde_json::to_string(&orig.vpn).unwrap_or_else(|_| "{}".to_string());
         let dup_name = format!("{} (Copy)", orig.name);
 
-        sqlx::query(
+        let copy_res: AppResult<(bool, bool, bool, bool, bool, bool, bool)> = (|| {
+            let has_db_password = vault.copy_secret(profile_id, &new_id, SecretKind::DbPassword)?;
+            let has_ssh_password =
+                vault.copy_secret(profile_id, &new_id, SecretKind::SshPassword)?;
+            let has_ssh_passphrase =
+                vault.copy_secret(profile_id, &new_id, SecretKind::SshPassphrase)?;
+            let has_jump_secret = vault.copy_secret(profile_id, &new_id, SecretKind::JumpSecret)?;
+            let has_http_tunnel_secret =
+                vault.copy_secret(profile_id, &new_id, SecretKind::HttpTunnelSecret)?;
+            let has_vpn_secret = vault.copy_secret(profile_id, &new_id, SecretKind::VpnSecret)?;
+            let has_vpn_config_text =
+                vault.copy_secret(profile_id, &new_id, SecretKind::VpnConfigText)?;
+            Ok((
+                has_db_password,
+                has_ssh_password,
+                has_ssh_passphrase,
+                has_jump_secret,
+                has_http_tunnel_secret,
+                has_vpn_secret,
+                has_vpn_config_text,
+            ))
+        })();
+
+        let (
+            has_db_password,
+            has_ssh_password,
+            has_ssh_passphrase,
+            has_jump_secret,
+            has_http_tunnel_secret,
+            has_vpn_secret,
+            has_vpn_config_text,
+        ) = match copy_res {
+            Ok(flags) => flags,
+            Err(e) => {
+                let _ = vault.delete_all_for_profile(&new_id);
+                return Err(e);
+            }
+        };
+
+        let insert_res = sqlx::query(
             r#"
             INSERT INTO connection_profiles (
                 id, name, group_id, color, is_favorite, engine, host, port, username,
                 default_database, file_path, create_if_missing, ssl_mode, ssl_ca_cert_path,
                 charset, connect_timeout_secs, query_timeout_secs, read_only, confirm_destructive,
                 requires_vpn, notes,
-                ssh_json, has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret,
+                ssh_json, http_tunnel_json, vpn_json,
+                has_db_password, has_ssh_password, has_ssh_passphrase, has_jump_secret, has_http_tunnel_secret, has_vpn_secret, has_vpn_config_text,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&new_id)
@@ -796,11 +904,45 @@ impl LocalStore {
         .bind(if orig.requires_vpn { 1_i64 } else { 0_i64 })
         .bind(&orig.notes)
         .bind(&ssh_json)
+        .bind(&http_tunnel_json)
+        .bind(&vpn_json)
+        .bind(if has_db_password { 1_i64 } else { 0_i64 })
+        .bind(if has_ssh_password { 1_i64 } else { 0_i64 })
+        .bind(if has_ssh_passphrase { 1_i64 } else { 0_i64 })
+        .bind(if has_jump_secret { 1_i64 } else { 0_i64 })
+        .bind(if has_http_tunnel_secret { 1_i64 } else { 0_i64 })
+        .bind(if has_vpn_secret { 1_i64 } else { 0_i64 })
+        .bind(if has_vpn_config_text { 1_i64 } else { 0_i64 })
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
         .await
-        .map_err(|e| AppError::from_sqlx(e, "local-sqlite"))?;
+        .map_err(|e| AppError::from_sqlx(e, "local-sqlite"));
+
+        if let Err(e) = insert_res {
+            let _ = vault.delete_all_for_profile(&new_id);
+            return Err(e);
+        }
+
+        for (k, v) in orig.options {
+            if let Err(e) = sqlx::query(
+                "INSERT INTO connection_options (profile_id, opt_key, opt_value) VALUES (?, ?, ?)",
+            )
+            .bind(&new_id)
+            .bind(k)
+            .bind(v)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::from_sqlx(e, "local-sqlite"))
+            {
+                let _ = sqlx::query("DELETE FROM connection_profiles WHERE id = ?")
+                    .bind(&new_id)
+                    .execute(&self.pool)
+                    .await;
+                let _ = vault.delete_all_for_profile(&new_id);
+                return Err(e);
+            }
+        }
 
         self.get_profile(&new_id).await
     }
@@ -1309,12 +1451,15 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn test_profile_save_and_duplicate_strips_secrets() {
+    async fn test_profile_save_and_duplicate_copies_secrets_and_options() {
         let dir = tempdir().unwrap();
         let store = LocalStore::init(&dir.path().join("meta.sqlite"))
             .await
             .unwrap();
         let vault = CredentialVault::new_in_memory();
+
+        let mut opts = HashMap::new();
+        opts.insert("schema".to_string(), "rtlh".to_string());
 
         let input = ConnectionInput {
             id: None,
@@ -1341,26 +1486,43 @@ mod tests {
             requires_vpn: Some(true),
             notes: Some("Dev database".into()),
             ssh: SshConfig::default(),
-            ssh_password: None,
-            ssh_passphrase: None,
+            ssh_password: Some("ssh_secret".into()),
+            ssh_passphrase: Some("ssh_pass".into()),
             jump_secret: None,
             http_tunnel: None,
             http_tunnel_secret: None,
-            options: None,
+            vpn: None,
+            vpn_secret: None,
+            vpn_config_text: None,
+            options: Some(opts),
         };
 
         let saved = store.save_profile(input, &vault).await.unwrap();
         assert!(saved.has_db_password);
+        assert!(saved.has_ssh_password);
+        assert!(saved.has_ssh_passphrase);
         assert_eq!(
             vault.get_secret(&saved.id, SecretKind::DbPassword).unwrap(),
             Some("super_secret".to_string())
         );
 
-        let dup = store.duplicate_profile(&saved.id).await.unwrap();
-        assert!(!dup.has_db_password);
+        let dup = store.duplicate_profile(&saved.id, &vault).await.unwrap();
+        assert!(dup.has_db_password);
+        assert!(dup.has_ssh_password);
+        assert!(dup.has_ssh_passphrase);
+        assert!(!dup.has_jump_secret);
         assert_eq!(
             vault.get_secret(&dup.id, SecretKind::DbPassword).unwrap(),
-            None
+            Some("super_secret".to_string())
         );
+        assert_eq!(
+            vault.get_secret(&dup.id, SecretKind::SshPassword).unwrap(),
+            Some("ssh_secret".to_string())
+        );
+        assert_eq!(
+            vault.get_secret(&dup.id, SecretKind::SshPassphrase).unwrap(),
+            Some("ssh_pass".to_string())
+        );
+        assert_eq!(dup.options.get("schema").map(String::as_str), Some("rtlh"));
     }
 }

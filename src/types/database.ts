@@ -42,6 +42,52 @@ export interface GeneratedHttpTunnelScript {
   phpScript: string;
 }
 
+export type VpnProvider =
+  | 'none'
+  | 'wireguard'
+  | 'openvpn'
+  | 'tailscale'
+  | 'socks5'
+  | 'http_proxy';
+
+export interface VpnConfig {
+  enabled: boolean;
+  provider: VpnProvider;
+  configFilePath?: string | null;
+  proxyHost: string;
+  proxyPort: number;
+  username?: string | null;
+  controlUrl?: string | null;
+  binaryPath?: string | null;
+  openvpnMode?: 'docker' | 'socks_bridge' | 'binary' | string | null;
+  timeoutSecs: number;
+}
+
+export interface VpnTestResult {
+  connected: boolean;
+  provider: VpnProvider;
+  endpoint: string;
+  localPort?: number | null;
+  latencyMs: number;
+  summary: string;
+  warnings: string[];
+}
+
+export interface VpnToolStatus {
+  name: string;
+  available: boolean;
+  path?: string | null;
+  hint: string;
+}
+
+export interface VpnToolsDetection {
+  wireproxy: VpnToolStatus;
+  tailscaled: VpnToolStatus;
+  tailscale: VpnToolStatus;
+  openvpn: VpnToolStatus;
+  docker: VpnToolStatus;
+}
+
 export interface ConnectionGroup {
   id: string;
   name: string;
@@ -73,12 +119,15 @@ export interface ConnectionProfile {
   notes?: string | null;
   ssh: SshConfig;
   httpTunnel?: HttpTunnelConfig;
+  vpn?: VpnConfig;
   options: Record<string, string>;
   hasDbPassword: boolean;
   hasSshPassword: boolean;
   hasSshPassphrase: boolean;
   hasJumpSecret: boolean;
   hasHttpTunnelSecret?: boolean;
+  hasVpnSecret?: boolean;
+  hasVpnConfigText?: boolean;
   lastConnectedAt?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -114,6 +163,9 @@ export interface ConnectionInput {
   jumpSecret?: string | null;
   httpTunnel?: HttpTunnelConfig | null;
   httpTunnelSecret?: string | null;
+  vpn?: VpnConfig | null;
+  vpnSecret?: string | null;
+  vpnConfigText?: string | null;
   options?: Record<string, string> | null;
 }
 
@@ -155,6 +207,8 @@ export interface ActiveSessionInfo {
   capabilities: DriverCapabilities;
   inTransaction: boolean;
   sshLocalPort?: number | null;
+  vpnLocalPort?: number | null;
+  vpnProvider?: VpnProvider | null;
 }
 
 export interface SshTestResult {
@@ -307,6 +361,7 @@ export interface CrudBatchRequest {
   table: TableRef;
   mutations: RowMutation[];
   allowUnsafeWithoutPk: boolean;
+  cascadeDelete?: boolean;
 }
 
 export interface QueryOptions {
@@ -600,6 +655,53 @@ export interface ImportExecuteRequest {
   previewOnly: boolean;
   disableFkChecks?: boolean;
   tolerantMode?: boolean;
+  replaceExistingTables?: boolean;
+  jobId?: string | null;
+}
+
+export interface ImportTableProgress {
+  name: string;
+  status: 'pending' | 'running' | 'done' | 'error';
+  totalStatements: number;
+  executedStatements: number;
+  skippedStatements: number;
+  failedStatements: number;
+}
+
+export interface ImportProgressSnapshot {
+  jobId: string;
+  phase: 'parsing' | 'preparing' | 'importing' | 'auditing' | 'restoring' | 'done' | 'cancelled' | 'error';
+  currentTable?: string | null;
+  totalItems: number;
+  processedItems: number;
+  executedItems: number;
+  skippedItems: number;
+  failedItems: number;
+  tables: ImportTableProgress[];
+  finished: boolean;
+}
+
+export interface TransferTableProgress {
+  sourceTable: string;
+  targetTable: string;
+  status: 'pending' | 'running' | 'succeeded' | 'partial' | 'failed' | 'cancelled';
+  rowsTransferred: number;
+  estimatedRows?: number | null;
+  batchesFailed: number;
+  errorSummary?: string | null;
+}
+
+export interface TransferProgressSnapshot {
+  jobId: string;
+  currentTable?: string | null;
+  totalTables: number;
+  completedTables: number;
+  succeededTables: number;
+  failedTables: number;
+  totalRowsTransferred: number;
+  tables: TransferTableProgress[];
+  finished: boolean;
+  cancelled: boolean;
 }
 
 export interface ImportRowError {
