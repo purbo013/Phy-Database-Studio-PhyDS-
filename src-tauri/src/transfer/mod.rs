@@ -775,6 +775,60 @@ fn update_transfer_progress(
     }
 }
 
+fn major_version_from_str(ver: &str) -> Option<u32> {
+    for token in ver.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        if let Some((maj, _)) = token.split_once('.') {
+            if let Ok(n) = maj.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_mysql_ddl_for_compat(ddl: &str) -> (String, Vec<String>) {
+    let mut out = ddl.to_string();
+    let mut notes = Vec::new();
+
+    if out.to_uppercase().contains(" JSON") {
+        let re = regex::Regex::new(r"(?i)\bJSON\b").unwrap();
+        out = re.replace_all(&out, "LONGTEXT").into_owned();
+        notes.push("Tipe kolom JSON disesuaikan menjadi LONGTEXT agar kompatibel dengan versi MySQL target.".into());
+    }
+    if out.contains("utf8mb4_0900_") || out.contains("utf8mb4_uca1400_") {
+        let re = regex::Regex::new(r"(?i)utf8mb4_(0900|uca1400)_[a-z0-9_]+").unwrap();
+        out = re.replace_all(&out, "utf8mb4_general_ci").into_owned();
+        notes.push("Collation MySQL 8 (utf8mb4_0900_*) disesuaikan menjadi utf8mb4_general_ci.".into());
+    }
+    if out.contains("utf8mb3") {
+        out = out.replace("utf8mb3", "utf8");
+        notes.push("Charset utf8mb3 disesuaikan menjadi utf8 agar kompatibel dengan MySQL 5.".into());
+    }
+    (out, notes)
+}
+
+fn strip_incompatible_defaults(ddl: &str) -> String {
+    // Strip DEFAULT CURRENT_TIMESTAMP(...) or DEFAULT (...) expression defaults that older MySQL 5 rejects
+    let re_expr = regex::Regex::new(r"(?i)\s+DEFAULT\s+\([^)]+\)").unwrap();
+    let step1 = re_expr.replace_all(ddl, "").into_owned();
+    let re_ts = regex::Regex::new(r"(?i)\s+DEFAULT\s+CURRENT_TIMESTAMP(\(\d*\))?").unwrap();
+    re_ts.replace_all(&step1, "").into_owned()
+}
+
+fn sanitize_zero_dates_in_sql(sql: &str) -> (String, bool) {
+    let mut changed = false;
+    let mut out = sql.to_string();
+    for pat in ["'0000-00-00 00:00:00'", "'0000-00-00'"] {
+        if out.contains(pat) {
+            out = out.replace(pat, "NULL");
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
 async fn transfer_one(
     src: &ManagedSession,
     tgt: &ManagedSession,
@@ -800,6 +854,58 @@ async fn transfer_one(
     let fq = qualified_table_name(&tp.target_ref, tgt_engine);
     let opts = target_opts(&req.target_database);
 
+    // Carry over column type-mapping warnings into transfer log so user sees exact adjustments
+    for w in &tp.plan.warnings {
+        if !log.warnings.contains(w) {
+            log.warnings.push(w.clone());
+        }
+    }
+
+    // Detect engine/version differences (e.g. MySQL 5 vs MySQL 8) and relax MySQL session guards
+    let is_mysql_tgt = matches!(tgt_engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb);
+    let src_ver = src
+        .driver_session
+        .get_server_info()
+        .await
+        .ok()
+        .map(|s| s.version)
+        .unwrap_or_default();
+    let tgt_ver = tgt
+        .driver_session
+        .get_server_info()
+        .await
+        .ok()
+        .map(|s| s.version)
+        .unwrap_or_default();
+    let src_maj = major_version_from_str(&src_ver);
+    let tgt_maj = major_version_from_str(&tgt_ver);
+    if src.profile.engine != tgt_engine {
+        log.warnings.push(format!(
+            "Lintas engine ({:?} → {:?}): tipe kolom & sintaks DDL disesuaikan otomatis.",
+            src.profile.engine, tgt_engine
+        ));
+    } else if src_maj.is_some() && tgt_maj.is_some() && src_maj != tgt_maj {
+        log.warnings.push(format!(
+            "Beda versi server ({} → {}): mode kompatibilitas aktif (penyesuaian DDL, collation, dan strict mode).",
+            src_ver, tgt_ver
+        ));
+    }
+
+    if is_mysql_tgt {
+        let _ = tgt
+            .driver_session
+            .execute_query("SET FOREIGN_KEY_CHECKS = 0;", &opts, cancel.clone())
+            .await;
+        let _ = tgt
+            .driver_session
+            .execute_query(
+                "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO';",
+                &opts,
+                cancel.clone(),
+            )
+            .await;
+    }
+
     let mut exists = tgt
         .driver_session
         .get_table_structure(&tp.target_ref)
@@ -809,12 +915,24 @@ async fn transfer_one(
 
     if req.mode != DataTransferMode::DataOnly {
         if exists && req.drop_target_first {
+            let drop_sql = match tgt_engine {
+                DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb => {
+                    format!("DROP TABLE IF EXISTS {} CASCADE;", fq)
+                }
+                _ => drop_table_sql(tgt_engine, &fq),
+            };
             tgt.driver_session
-                .execute_query(&drop_table_sql(tgt_engine, &fq), &opts, cancel.clone())
+                .execute_query(&drop_sql, &opts, cancel.clone())
                 .await?;
             exists = false;
         }
         if exists && req.mode == DataTransferMode::SchemaOnly {
+            if is_mysql_tgt {
+                let _ = tgt
+                    .driver_session
+                    .execute_query("SET FOREIGN_KEY_CHECKS = 1;", &opts, CancellationToken::new())
+                    .await;
+            }
             return Err(AppError::validation(format!(
                 "Target table '{}' already exists. Enable 'drop target first' to recreate it.",
                 tp.target_ref.table
@@ -822,14 +940,53 @@ async fn transfer_one(
         }
     }
     if !exists && (req.mode != DataTransferMode::DataOnly || req.create_target_if_missing) {
-        tgt.driver_session
+        let create_res = tgt
+            .driver_session
             .execute_query(&tp.create_table_ddl, &opts, cancel.clone())
-            .await?;
+            .await;
+        if let Err(first_err) = create_res {
+            if is_mysql_tgt {
+                let (mut compat_ddl, compat_notes) =
+                    sanitize_mysql_ddl_for_compat(&tp.create_table_ddl);
+                let retry1 = if compat_ddl != tp.create_table_ddl {
+                    tgt.driver_session
+                        .execute_query(&compat_ddl, &opts, cancel.clone())
+                        .await
+                } else {
+                    Err(first_err.clone())
+                };
+                match retry1 {
+                    Ok(_) => {
+                        log.warnings.extend(compat_notes);
+                    }
+                    Err(_) => {
+                        compat_ddl = strip_incompatible_defaults(&compat_ddl);
+                        tgt.driver_session
+                            .execute_query(&compat_ddl, &opts, cancel.clone())
+                            .await
+                            .map_err(|_| first_err)?;
+                        log.warnings.extend(compat_notes);
+                        log.warnings.push(
+                            "Ekspresi DEFAULT yang tidak didukung versi MySQL target dilewati agar tabel tetap bisa dibuat."
+                                .into(),
+                        );
+                    }
+                }
+            } else {
+                return Err(first_err);
+            }
+        }
         for idx_sql in &tp.index_ddls {
-            let _ = tgt
+            if let Err(idx_err) = tgt
                 .driver_session
                 .execute_query(idx_sql, &opts, cancel.clone())
-                .await;
+                .await
+            {
+                log.warnings.push(format!(
+                    "Index dilewati karena tidak kompatibel dengan target: {}",
+                    idx_err.message
+                ));
+            }
         }
         log.schema_created = true;
         exists = true;
@@ -958,7 +1115,31 @@ async fn transfer_one(
                     }
                     if e.category == ErrorCategory::QueryCancelled {
                         log.status = "cancelled".into();
+                        if is_mysql_tgt {
+                            let _ = tgt
+                                .driver_session
+                                .execute_query("SET FOREIGN_KEY_CHECKS = 1;", &opts, CancellationToken::new())
+                                .await;
+                        }
                         return Ok(());
+                    }
+                    // Auto-heal MySQL 5 -> MySQL 8 zero dates ('0000-00-00')
+                    if is_mysql_tgt {
+                        let (sanitized, changed) = sanitize_zero_dates_in_sql(&script);
+                        if changed
+                            && tgt
+                                .driver_session
+                                .execute_query(&sanitized, &opts, cancel.clone())
+                                .await
+                                .is_ok()
+                        {
+                            log.rows_transferred += chunk.len() as u64;
+                            let note = "Nilai tanggal '0000-00-00' disesuaikan menjadi NULL agar diterima oleh MySQL target.".to_string();
+                            if !log.warnings.contains(&note) {
+                                log.warnings.push(note);
+                            }
+                            continue;
+                        }
                     }
                     log.batches_failed += 1;
                     if log.errors.len() < 20 {
@@ -994,6 +1175,12 @@ async fn transfer_one(
             break;
         }
         page_no += 1;
+    }
+    if is_mysql_tgt {
+        let _ = tgt
+            .driver_session
+            .execute_query("SET FOREIGN_KEY_CHECKS = 1;", &opts, CancellationToken::new())
+            .await;
     }
     Ok(())
 }
@@ -1088,6 +1275,7 @@ pub async fn execute_transfer(
             batches_failed: 0,
             duration_ms: 0,
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
 
         if cancel.is_cancelled() {

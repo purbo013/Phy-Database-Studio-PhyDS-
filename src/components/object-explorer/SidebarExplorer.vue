@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -31,6 +32,7 @@ import {
   Zap,
 } from 'lucide-vue-next';
 import IndeterminateBar from '@/components/common/IndeterminateBar.vue';
+import CopyTableModal, { type CopyTableLaunchContext } from '@/components/transfer/CopyTableModal.vue';
 import { backendApi, normalizeAppError } from '@/services/api';
 import { formatBytes } from '@/services/sqlTools';
 import { useConnectionStore } from '@/stores/connectionStore';
@@ -72,6 +74,7 @@ const anyExplorerBusy = computed(
 );
 const confirmDeleteProfile = ref<ConnectionProfile | null>(null);
 const deleteVaultSecrets = ref(true);
+const copyTableCtx = ref<CopyTableLaunchContext | null>(null);
 
 const createDbModal = ref<{ session: ActiveSessionInfo; name: string; charset: string } | null>(null);
 const creatingDb = ref(false);
@@ -1488,6 +1491,21 @@ async function confirmDeleteNow() {
         <button
           type="button"
           class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="
+            copyTableCtx = {
+              sourceSession: ctxMenu.session,
+              sourceDatabase: ctxMenu.dbName,
+              sourceSchema: null,
+              initialTable: null,
+            }
+          "
+        >
+          <ArrowLeftRight class="w-3.5 h-3.5 text-teal-500 shrink-0" />
+          <span>Copy Table(s) To Different Host/Database…</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
           @click="workspaceStore.openTableDesignerTab(ctxMenu.session.sessionId, { database: ctxMenu.dbName })"
         >
           <Plus class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
@@ -1555,6 +1573,23 @@ async function confirmDeleteNow() {
 
       <!-- Table / View / Object Context Menu -->
       <template v-else>
+        <button
+          v-if="ctxMenu.obj.kind === 'table'"
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium flex items-center gap-2"
+          @click="
+            copyTableCtx = {
+              sourceSession: ctxMenu.session,
+              sourceDatabase: ctxMenu.obj.database ?? null,
+              sourceSchema: ctxMenu.obj.schema ?? null,
+              initialTable: ctxMenu.obj.name,
+            }
+          "
+        >
+          <ArrowLeftRight class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy Table(s) To Different Host/Database…</span>
+        </button>
+        <div v-if="ctxMenu.obj.kind === 'table'" class="my-1 border-t border-slate-200 dark:border-slate-800" />
         <button
           v-if="ctxMenu.obj.kind === 'table' || ctxMenu.obj.kind === 'view'"
           type="button"
@@ -1653,5 +1688,8 @@ async function confirmDeleteNow() {
         </template>
       </template>
     </div>
+
+    <!-- Copy Table(s) To Different Host/Database Modal -->
+    <CopyTableModal :context="copyTableCtx" @close="copyTableCtx = null" />
   </aside>
 </template>

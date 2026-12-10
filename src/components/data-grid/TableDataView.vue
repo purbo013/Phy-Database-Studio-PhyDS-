@@ -103,7 +103,57 @@ function handleColMenuKeydown(e: KeyboardEvent) {
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleColMenuDocClick);
   document.removeEventListener('keydown', handleColMenuKeydown);
+  clearLongPressTimer();
+  stopColResize();
 });
+
+const columnWidths = reactive<Record<string, number>>({});
+let resizingCol: { name: string; startX: number; startWidth: number } | null = null;
+
+function onColResizeMove(e: MouseEvent) {
+  if (!resizingCol) return;
+  const next = Math.round(resizingCol.startWidth + (e.clientX - resizingCol.startX));
+  columnWidths[resizingCol.name] = Math.max(60, Math.min(1400, next));
+}
+
+function stopColResize() {
+  resizingCol = null;
+  window.removeEventListener('mousemove', onColResizeMove);
+  window.removeEventListener('mouseup', stopColResize);
+}
+
+function startColResize(colName: string, e: MouseEvent) {
+  const handle = e.currentTarget as HTMLElement | null;
+  const th = handle?.closest('th');
+  const startWidth = th ? th.getBoundingClientRect().width : (columnWidths[colName] ?? 160);
+  resizingCol = { name: colName, startX: e.clientX, startWidth };
+  window.addEventListener('mousemove', onColResizeMove);
+  window.addEventListener('mouseup', stopColResize);
+}
+
+function resetColWidth(colName: string) {
+  delete columnWidths[colName];
+}
+
+function colWidthStyle(colName: string): Record<string, string> | undefined {
+  const w = columnWidths[colName];
+  if (!w) return undefined;
+  return { width: `${w}px`, minWidth: `${w}px`, maxWidth: `${w}px` };
+}
+
+const vCellFocus = {
+  mounted(el: HTMLElement) {
+    el.focus();
+    if (el instanceof HTMLInputElement && el.type === 'text') {
+      el.select();
+    }
+  },
+};
+
+const inlineEditCell = ref<{ rowIdx: number; colIdx: number; draft: string } | null>(null);
+let longPressTimer: number | null = null;
+let longPressStartPos: { x: number; y: number } | null = null;
+let longPressTriggered = false;
 
 // Staged CRUD state
 const editedCells = reactive<Record<string, Record<string, unknown>>>({});
@@ -225,6 +275,7 @@ function clearPendingChanges() {
   Object.keys(deletedRows).forEach((k) => delete deletedRows[Number(k)]);
   insertedRows.value = [];
   editingCell.value = null;
+  inlineEditCell.value = null;
   clearCheckedRows();
 }
 
@@ -291,11 +342,62 @@ function isCellDirty(rowIdx: number, colIdx: number): boolean {
   return Boolean(colName && editedCells[rowIdx] && colName in editedCells[rowIdx]);
 }
 
+function isTextColumnType(dataType: string): boolean {
+  const dt = dataType.toUpperCase();
+  return (
+    dt.includes('CHAR') ||
+    dt.includes('TEXT') ||
+    dt.includes('CLOB') ||
+    dt.includes('STRING')
+  );
+}
+
+function cellEditorKind(dataType: string): 'date' | 'datetime' | 'time' | 'text' {
+  const dt = dataType.toUpperCase();
+  if (dt.includes('DATETIME') || dt.includes('TIMESTAMP')) return 'datetime';
+  if (dt === 'DATE' || dt.startsWith('DATE(')) return 'date';
+  if (dt === 'TIME' || dt.startsWith('TIME(') || dt.includes('TIMETZ')) return 'time';
+  return 'text';
+}
+
+function toDateInputValue(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  const str = String(val).trim();
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(str);
+  return m ? m[1] : str;
+}
+
+function toDateTimeInputValue(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  const str = String(val).trim();
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)/.exec(str);
+  if (m) {
+    const timePart = m[2].length === 5 ? `${m[2]}:00` : m[2];
+    return `${m[1]}T${timePart}`;
+  }
+  const dOnly = /^(\d{4}-\d{2}-\d{2})$/.exec(str);
+  return dOnly ? `${dOnly[1]}T00:00:00` : str;
+}
+
+function toTimeInputValue(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  const str = String(val).trim();
+  const m = /(\d{2}:\d{2}(?::\d{2})?)/.exec(str);
+  return m ? m[1] : str;
+}
+
 function parseDraftValue(draft: string, isNull: boolean, dataType: string): unknown {
   if (isNull) return null;
   const dt = dataType.toUpperCase();
+  const kind = cellEditorKind(dataType);
+  if (!isTextColumnType(dataType) && draft.trim() === '') {
+    return null;
+  }
+  if (kind === 'datetime') {
+    return draft.replace('T', ' ');
+  }
   if (
-    (dt.includes('INT') || dt.includes('NUMERIC') || dt.includes('FLOAT') || dt.includes('REAL')) &&
+    (dt.includes('INT') || dt.includes('NUMERIC') || dt.includes('DECIMAL') || dt.includes('FLOAT') || dt.includes('DOUBLE') || dt.includes('REAL')) &&
     draft.trim() !== '' &&
     !Number.isNaN(Number(draft))
   ) {
@@ -328,8 +430,45 @@ function canEditTable(): boolean {
   return true;
 }
 
-function startCellEdit(rowIdx: number, colIdx: number) {
+function clearLongPressTimer() {
+  if (longPressTimer !== null) {
+    window.clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+  longPressStartPos = null;
+}
+
+function onCellMouseDown(rIdx: number, cIdx: number, e: MouseEvent) {
+  if (e.button !== 0) return;
+  if (inlineEditCell.value?.rowIdx === rIdx && inlineEditCell.value?.colIdx === cIdx) {
+    return;
+  }
+  longPressTriggered = false;
+  clearLongPressTimer();
+  longPressStartPos = { x: e.clientX, y: e.clientY };
+  longPressTimer = window.setTimeout(() => {
+    longPressTimer = null;
+    longPressTriggered = true;
+    startCellModalEdit(rIdx, cIdx);
+  }, 450);
+}
+
+function onCellMouseMove(e: MouseEvent) {
+  if (!longPressStartPos || longPressTimer === null) return;
+  const dx = e.clientX - longPressStartPos.x;
+  const dy = e.clientY - longPressStartPos.y;
+  if (dx * dx + dy * dy > 36) {
+    clearLongPressTimer();
+  }
+}
+
+function onCellMouseUp() {
+  clearLongPressTimer();
+}
+
+function startCellModalEdit(rowIdx: number, colIdx: number) {
   if (!canEditTable()) return;
+  inlineEditCell.value = null;
   const current = getEffectiveCellValue(rowIdx, colIdx);
   editingCell.value = {
     rowIdx,
@@ -339,13 +478,31 @@ function startCellEdit(rowIdx: number, colIdx: number) {
   };
 }
 
-function commitCellEdit(saveImmediately = false) {
-  if (!editingCell.value || !pageData.value) return;
-  const { rowIdx, colIdx, draft, isNull } = editingCell.value;
+function startInlineCellEdit(rowIdx: number, colIdx: number) {
+  clearLongPressTimer();
+  if (longPressTriggered) {
+    longPressTriggered = false;
+    return;
+  }
+  if (!canEditTable() || !pageData.value) return;
+  const col = pageData.value.columns[colIdx];
+  const current = getEffectiveCellValue(rowIdx, colIdx);
+  const kind = cellEditorKind(col?.dataType ?? '');
+  const draft =
+    kind === 'date'
+      ? toDateInputValue(current)
+      : kind === 'datetime'
+        ? toDateTimeInputValue(current)
+        : kind === 'time'
+          ? toTimeInputValue(current)
+          : formatForInput(current);
+  inlineEditCell.value = { rowIdx, colIdx, draft };
+}
+
+function applyCellValue(rowIdx: number, colIdx: number, parsed: unknown) {
+  if (!pageData.value) return;
   const col = pageData.value.columns[colIdx];
   const orig = pageData.value.rows[rowIdx][colIdx];
-  const parsed = parseDraftValue(draft, isNull, col.dataType);
-
   if (parsed === orig) {
     if (editedCells[rowIdx]) {
       delete editedCells[rowIdx][col.name];
@@ -355,6 +512,53 @@ function commitCellEdit(saveImmediately = false) {
     if (!editedCells[rowIdx]) editedCells[rowIdx] = {};
     editedCells[rowIdx][col.name] = parsed;
   }
+}
+
+function commitInlineCellEdit() {
+  if (!inlineEditCell.value || !pageData.value) return;
+  const { rowIdx, colIdx, draft } = inlineEditCell.value;
+  const col = pageData.value.columns[colIdx];
+  const parsed = parseDraftValue(draft, false, col.dataType);
+  applyCellValue(rowIdx, colIdx, parsed);
+  inlineEditCell.value = null;
+  if (pendingMutationsCount.value > 0) {
+    void applyPendingChanges();
+  }
+}
+
+function setInlineCellNull() {
+  if (!inlineEditCell.value || !pageData.value) return;
+  const { rowIdx, colIdx } = inlineEditCell.value;
+  applyCellValue(rowIdx, colIdx, null);
+  inlineEditCell.value = null;
+  if (pendingMutationsCount.value > 0) {
+    void applyPendingChanges();
+  }
+}
+
+function resetInlineCell() {
+  if (!inlineEditCell.value || !pageData.value) return;
+  const { rowIdx, colIdx } = inlineEditCell.value;
+  const col = pageData.value.columns[colIdx];
+  if (editedCells[rowIdx]) {
+    delete editedCells[rowIdx][col.name];
+    if (Object.keys(editedCells[rowIdx]).length === 0) {
+      delete editedCells[rowIdx];
+    }
+  }
+  inlineEditCell.value = null;
+}
+
+function cancelInlineCellEdit() {
+  inlineEditCell.value = null;
+}
+
+function commitCellEdit(saveImmediately = false) {
+  if (!editingCell.value || !pageData.value) return;
+  const { rowIdx, colIdx, draft, isNull } = editingCell.value;
+  const col = pageData.value.columns[colIdx];
+  const parsed = parseDraftValue(draft, isNull, col.dataType);
+  applyCellValue(rowIdx, colIdx, parsed);
   editingCell.value = null;
   if (saveImmediately && pendingMutationsCount.value > 0) {
     void applyPendingChanges();
@@ -916,7 +1120,7 @@ function copyCellValue(rIdx: number, cIdx: number) {
         </div>
       </div>
 
-      <table v-if="pageData" class="w-full border-collapse text-left font-mono text-[11px]">
+      <table v-if="pageData" class="min-w-full w-max border-collapse text-left font-mono text-[11px]">
         <thead class="sticky top-0 z-10 bg-slate-100 dark:bg-surface-850 border-b border-slate-200 dark:border-slate-700 select-none">
           <tr>
             <th class="px-2 py-1.5 w-8 text-center border-r border-slate-200 dark:border-slate-800">
@@ -933,27 +1137,35 @@ function copyCellValue(rIdx: number, cIdx: number) {
             <th
               v-for="{ col } in visibleColumnEntries"
               :key="col.name"
-              class="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+              :style="colWidthStyle(col.name)"
+              class="relative px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
               @click="toggleSort(col.name)"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200">
+                <span class="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-200 truncate">
                   <KeyRound
                     v-if="pageData.primaryKeys.includes(col.name)"
-                    class="w-3 h-3 text-amber-400"
+                    class="w-3 h-3 text-amber-400 shrink-0"
                   />
                   {{ col.name }}
                 </span>
                 <ArrowUp
                   v-if="sort?.column === col.name && sort.direction === 'ASC'"
-                  class="w-3 h-3 text-blue-500"
+                  class="w-3 h-3 text-blue-500 shrink-0"
                 />
                 <ArrowDown
                   v-else-if="sort?.column === col.name && sort.direction === 'DESC'"
-                  class="w-3 h-3 text-blue-500"
+                  class="w-3 h-3 text-blue-500 shrink-0"
                 />
               </div>
-              <div class="text-[9px] font-normal text-slate-400">{{ col.dataType }}</div>
+              <div class="text-[9px] font-normal text-slate-400 truncate">{{ col.dataType }}</div>
+              <div
+                class="absolute top-0 right-0 bottom-0 w-2 -mr-1 cursor-col-resize hover:bg-blue-500/60 active:bg-blue-500 z-10 transition-colors"
+                title="Geser untuk ubah lebar kolom · Double-click untuk reset"
+                @click.stop
+                @mousedown.stop.prevent="startColResize(col.name, $event)"
+                @dblclick.stop="resetColWidth(col.name)"
+              />
             </th>
           </tr>
         </thead>
@@ -1024,25 +1236,108 @@ function copyCellValue(rIdx: number, cIdx: number) {
               </div>
             </td>
             <td
-              v-for="{ cIdx } in visibleColumnEntries"
+              v-for="{ col, cIdx } in visibleColumnEntries"
               :key="cIdx"
-              class="px-3 py-1 border-r border-slate-100 dark:border-slate-800/70 max-w-xs truncate cursor-pointer"
-              :class="isCellDirty(rIdx, cIdx) ? 'bg-amber-500/20 font-semibold' : ''"
-              title="Double-click to edit cell · Right-click to copy cell"
-              @dblclick="startCellEdit(rIdx, cIdx)"
+              :style="colWidthStyle(col.name)"
+              class="px-3 py-1 border-r border-slate-100 dark:border-slate-800/70 truncate cursor-pointer"
+              :class="[
+                columnWidths[col.name] ? '' : 'max-w-xs',
+                inlineEditCell?.rowIdx === rIdx && inlineEditCell?.colIdx === cIdx
+                  ? 'p-0.5 bg-blue-500/10'
+                  : isCellDirty(rIdx, cIdx)
+                    ? 'bg-amber-500/20 font-semibold'
+                    : '',
+              ]"
+              title="Double-click untuk edit langsung · Tekan lama (hold) untuk popup modal · Klik kanan untuk copy"
+              @mousedown="onCellMouseDown(rIdx, cIdx, $event)"
+              @mousemove="onCellMouseMove"
+              @mouseup="onCellMouseUp"
+              @mouseleave="onCellMouseUp"
+              @dblclick="startInlineCellEdit(rIdx, cIdx)"
               @contextmenu.prevent.stop="copyCellValue(rIdx, cIdx)"
             >
-              <span
-                v-if="getEffectiveCellValue(rIdx, cIdx) === null || getEffectiveCellValue(rIdx, cIdx) === undefined"
-                class="px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-400 italic text-[10px]"
-              >NULL</span>
-              <span v-else>
-                {{
-                  typeof getEffectiveCellValue(rIdx, cIdx) === 'object'
-                    ? JSON.stringify(getEffectiveCellValue(rIdx, cIdx))
-                    : String(getEffectiveCellValue(rIdx, cIdx))
-                }}
-              </span>
+              <div
+                v-if="inlineEditCell?.rowIdx === rIdx && inlineEditCell?.colIdx === cIdx"
+                class="flex items-center gap-1 min-w-[120px]"
+                @click.stop
+                @dblclick.stop
+                @mousedown.stop
+              >
+                <input
+                  v-if="cellEditorKind(col.dataType) === 'date'"
+                  v-model="inlineEditCell.draft"
+                  v-cell-focus
+                  type="date"
+                  class="w-full rounded border border-blue-500 bg-white dark:bg-surface-900 px-1.5 py-0.5 text-[11px] font-mono focus:outline-none"
+                  @keydown.enter.prevent="commitInlineCellEdit"
+                  @keydown.esc.prevent="cancelInlineCellEdit"
+                  @blur="commitInlineCellEdit"
+                />
+                <input
+                  v-else-if="cellEditorKind(col.dataType) === 'datetime'"
+                  v-model="inlineEditCell.draft"
+                  v-cell-focus
+                  type="datetime-local"
+                  step="1"
+                  class="w-full rounded border border-blue-500 bg-white dark:bg-surface-900 px-1.5 py-0.5 text-[11px] font-mono focus:outline-none"
+                  @keydown.enter.prevent="commitInlineCellEdit"
+                  @keydown.esc.prevent="cancelInlineCellEdit"
+                  @blur="commitInlineCellEdit"
+                />
+                <input
+                  v-else-if="cellEditorKind(col.dataType) === 'time'"
+                  v-model="inlineEditCell.draft"
+                  v-cell-focus
+                  type="time"
+                  step="1"
+                  class="w-full rounded border border-blue-500 bg-white dark:bg-surface-900 px-1.5 py-0.5 text-[11px] font-mono focus:outline-none"
+                  @keydown.enter.prevent="commitInlineCellEdit"
+                  @keydown.esc.prevent="cancelInlineCellEdit"
+                  @blur="commitInlineCellEdit"
+                />
+                <input
+                  v-else
+                  v-model="inlineEditCell.draft"
+                  v-cell-focus
+                  type="text"
+                  class="w-full rounded border border-blue-500 bg-white dark:bg-surface-900 px-1.5 py-0.5 text-[11px] font-mono focus:outline-none"
+                  @keydown.enter.prevent="commitInlineCellEdit"
+                  @keydown.esc.prevent="cancelInlineCellEdit"
+                  @blur="commitInlineCellEdit"
+                />
+                <button
+                  v-if="isTextColumnType(col.dataType)"
+                  type="button"
+                  title="Set nilai NULL"
+                  class="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 hover:bg-rose-500/20 hover:text-rose-500 text-[9px] font-bold shrink-0"
+                  @mousedown.prevent
+                  @click.stop="setInlineCellNull"
+                >
+                  NULL
+                </button>
+                <button
+                  type="button"
+                  title="Reset ke nilai awal"
+                  class="p-1 rounded bg-slate-200 dark:bg-slate-700 hover:bg-amber-500/20 hover:text-amber-500 shrink-0"
+                  @mousedown.prevent
+                  @click.stop="resetInlineCell"
+                >
+                  <RotateCcw class="w-3 h-3" />
+                </button>
+              </div>
+              <template v-else>
+                <span
+                  v-if="getEffectiveCellValue(rIdx, cIdx) === null || getEffectiveCellValue(rIdx, cIdx) === undefined"
+                  class="px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-400 italic text-[10px]"
+                >NULL</span>
+                <span v-else>
+                  {{
+                    typeof getEffectiveCellValue(rIdx, cIdx) === 'object'
+                      ? JSON.stringify(getEffectiveCellValue(rIdx, cIdx))
+                      : String(getEffectiveCellValue(rIdx, cIdx))
+                  }}
+                </span>
+              </template>
             </td>
           </tr>
         </tbody>

@@ -999,6 +999,7 @@ export interface TableTransferLog {
   batchesFailed: number;
   durationMs: number;
   errors: string[];
+  warnings?: string[];
 }
 
 export interface DataTransferResult {

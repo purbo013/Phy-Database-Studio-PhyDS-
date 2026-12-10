@@ -1376,6 +1376,8 @@ pub struct TableTransferLog {
     pub batches_failed: usize,
     pub duration_ms: u64,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
