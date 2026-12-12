@@ -3,6 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue';
 import {
   Bookmark,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clipboard,
   Clock,
   Download,
@@ -49,6 +51,62 @@ const historyItems = ref<QueryHistoryEntry[]>([]);
 const loadingHistory = ref(false);
 const historySearch = ref('');
 const historyFavoritesOnly = ref(false);
+const selectedHistoryMonth = ref<string>('ALL');
+const historyPage = ref(1);
+const historyPageSize = ref(20);
+
+function historyMonthKey(executedAt: string): string {
+  const d = new Date(executedAt);
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function formatHistoryMonthLabel(key: string): string {
+  if (key === 'unknown') return 'Lainnya';
+  const [y, m] = key.split('-').map(Number);
+  const d = new Date(y, (m || 1) - 1, 1);
+  return d.toLocaleDateString('id-ID', { month: 'short', year: 'numeric' });
+}
+
+const historyMonthTabs = computed<{ key: string; label: string; count: number }[]>(() => {
+  const counts = new Map<string, number>();
+  for (const item of historyItems.value) {
+    const k = historyMonthKey(item.executedAt);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const monthKeys = Array.from(counts.keys()).sort((a, b) => b.localeCompare(a));
+  return [
+    { key: 'ALL', label: 'Semua', count: historyItems.value.length },
+    ...monthKeys.map((k) => ({
+      key: k,
+      label: formatHistoryMonthLabel(k),
+      count: counts.get(k) ?? 0,
+    })),
+  ];
+});
+
+const filteredHistoryItems = computed<QueryHistoryEntry[]>(() => {
+  if (selectedHistoryMonth.value === 'ALL') return historyItems.value;
+  return historyItems.value.filter(
+    (item) => historyMonthKey(item.executedAt) === selectedHistoryMonth.value,
+  );
+});
+
+const historyTotalPages = computed(() =>
+  Math.max(1, Math.ceil(filteredHistoryItems.value.length / historyPageSize.value)),
+);
+
+const pagedHistoryItems = computed<QueryHistoryEntry[]>(() => {
+  const safePage = Math.min(Math.max(historyPage.value, 1), historyTotalPages.value);
+  const start = (safePage - 1) * historyPageSize.value;
+  return filteredHistoryItems.value.slice(start, start + historyPageSize.value);
+});
+
+watch([selectedHistoryMonth, historyPageSize], () => {
+  historyPage.value = 1;
+});
 
 const snippets = ref<SqlSnippet[]>([]);
 const loadingSnippets = ref(false);
@@ -122,8 +180,15 @@ async function loadHistory() {
     historyItems.value = await backendApi.listQueryHistory({
       search: historySearch.value.trim() || null,
       favoritesOnly: historyFavoritesOnly.value,
-      limit: 250,
+      limit: 1000,
     });
+    if (
+      selectedHistoryMonth.value !== 'ALL' &&
+      !historyMonthTabs.value.some((t) => t.key === selectedHistoryMonth.value)
+    ) {
+      selectedHistoryMonth.value = 'ALL';
+    }
+    historyPage.value = 1;
   } finally {
     loadingHistory.value = false;
   }
@@ -433,13 +498,13 @@ async function exportSanitizedLogs() {
       <!-- Multi-statement switcher -->
       <div
         v-if="(tab.lastResponse?.results.length ?? 0) > 1"
-        class="px-3 py-1 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto bg-slate-50/50 dark:bg-surface-900"
+        class="shrink-0 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto bg-slate-50/50 dark:bg-surface-900"
       >
         <button
           v-for="(res, idx) in tab.lastResponse!.results"
           :key="idx"
           type="button"
-          class="px-2.5 py-0.5 rounded text-[11px] font-medium"
+          class="px-2.5 py-0.5 rounded text-[11px] font-medium shrink-0"
           :class="activeResultIdx === idx ? 'bg-blue-600 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'"
           @click="activeResultIdx = idx"
         >
@@ -453,20 +518,20 @@ async function exportSanitizedLogs() {
 
       <div
         v-else-if="!currentResult.isQuery || currentResult.columns.length === 0"
-        class="flex-1 p-5 flex items-start gap-3"
+        class="flex-1 min-h-0 overflow-auto p-5 flex items-start gap-3"
       >
         <CheckCircle2 class="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-        <div class="space-y-1">
+        <div class="space-y-1 min-w-0 flex-1">
           <div class="font-semibold text-sm">{{ currentResult.message }}</div>
           <div class="text-slate-500">Completed in {{ currentResult.durationMs }} ms</div>
-          <pre class="mt-2 p-2.5 rounded bg-slate-100 dark:bg-surface-850 font-mono text-[11px]">{{ currentResult.sql }}</pre>
+          <pre class="mt-2 p-2.5 rounded bg-slate-100 dark:bg-surface-850 font-mono text-[11px] overflow-x-auto">{{ currentResult.sql }}</pre>
         </div>
       </div>
 
       <div
         v-else
         ref="resultScrollRef"
-        class="flex-1 overflow-auto"
+        class="flex-1 min-h-0 overflow-auto"
         @scroll="onResultScroll"
       >
         <table class="w-full border-collapse text-left font-mono text-[11px]">
@@ -588,7 +653,28 @@ async function exportSanitizedLogs() {
         </button>
       </div>
 
-      <div class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 relative">
+      <!-- Monthly Filter Tabs -->
+      <div
+        v-if="historyItems.length > 0"
+        class="shrink-0 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-surface-900/70 flex items-center gap-1.5 overflow-x-auto no-scrollbar"
+      >
+        <button
+          v-for="mt in historyMonthTabs"
+          :key="mt.key"
+          type="button"
+          class="px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0 transition"
+          :class="
+            selectedHistoryMonth === mt.key
+              ? 'bg-blue-600 text-white'
+              : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-300/70 dark:hover:bg-slate-700'
+          "
+          @click="selectedHistoryMonth = mt.key"
+        >
+          {{ mt.label }} ({{ mt.count }})
+        </button>
+      </div>
+
+      <div class="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 relative">
         <div
           v-if="loadingHistory"
           class="p-4 flex items-center justify-center gap-2 text-blue-500 font-medium"
@@ -597,7 +683,13 @@ async function exportSanitizedLogs() {
           <span>Loading query history…</span>
         </div>
         <div
-          v-for="item in historyItems"
+          v-else-if="pagedHistoryItems.length === 0"
+          class="p-6 text-center text-slate-400"
+        >
+          Tidak ada riwayat query pada filter/bulan ini.
+        </div>
+        <div
+          v-for="item in pagedHistoryItems"
           :key="item.id"
           class="px-3 py-2 hover:bg-slate-50 dark:hover:bg-surface-850 flex items-center justify-between gap-3"
         >
@@ -634,6 +726,43 @@ async function exportSanitizedLogs() {
               Load in Editor
             </button>
           </div>
+        </div>
+      </div>
+
+      <!-- Pagination Footer -->
+      <div
+        v-if="filteredHistoryItems.length > 0"
+        class="shrink-0 px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-surface-900 flex items-center justify-between text-[11px] text-slate-500 select-none"
+      >
+        <span>
+          Total: <strong>{{ filteredHistoryItems.length }}</strong> query
+        </span>
+        <div class="flex items-center gap-2">
+          <select
+            v-model.number="historyPageSize"
+            class="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-surface-850 px-2 py-0.5"
+          >
+            <option :value="20">20 / page</option>
+            <option :value="50">50 / page</option>
+            <option :value="100">100 / page</option>
+          </select>
+          <button
+            type="button"
+            :disabled="historyPage <= 1"
+            class="p-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+            @click="historyPage--"
+          >
+            <ChevronLeft class="w-3.5 h-3.5" />
+          </button>
+          <span>Page {{ historyPage }} / {{ historyTotalPages }}</span>
+          <button
+            type="button"
+            :disabled="historyPage >= historyTotalPages"
+            class="p-1 rounded border border-slate-300 dark:border-slate-700 disabled:opacity-40"
+            @click="historyPage++"
+          >
+            <ChevronRight class="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
     </div>

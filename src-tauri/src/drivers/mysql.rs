@@ -234,98 +234,42 @@ pub struct MysqlSession {
 }
 
 impl MysqlSession {
-    async fn run_single_statement(
+    async fn run_on_conn(
         &self,
+        conn: &mut sqlx::MySqlConnection,
         idx: usize,
         effective_sql: &str,
         select_mode: bool,
-        opts: &QueryOptions,
+        limit_opt: Option<u32>,
         stmt_start: Instant,
     ) -> AppResult<StatementResult> {
-        let mut tx_guard = self.tx_conn.lock().await;
-        if let Some(conn) = tx_guard.as_mut() {
-            if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
-                let use_sql = format!("USE {}", quote_ident(db, self.engine()));
-                let _ = sqlx::Executor::execute(&mut **conn, use_sql.as_str()).await;
-            }
-            if let Ok(cid) = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
-                .fetch_one(&mut **conn)
-                .await
-            {
-                self.active_conn_id.store(cid, Ordering::SeqCst);
-            }
-
-            if select_mode {
-                let rows = sqlx::query(effective_sql)
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-                Ok(Self::rows_to_result(
-                    idx,
-                    effective_sql,
-                    rows,
-                    opts.limit,
-                    stmt_start,
-                ))
-            } else {
-                let done = sqlx::Executor::execute(&mut **conn, effective_sql)
-                    .await
-                    .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-                let affected = done.rows_affected();
-                Ok(StatementResult {
-                    statement_index: idx,
-                    sql: effective_sql.to_string(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    affected_rows: Some(affected),
-                    duration_ms: stmt_start.elapsed().as_millis() as u64,
-                    message: format!("Affected {} row(s)", affected),
-                    is_query: false,
-                })
-            }
-        } else {
-            drop(tx_guard);
-            let mut conn = self
-                .pool
-                .acquire()
+        if select_mode {
+            let rows = sqlx::query(effective_sql)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-
-            if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
-                let use_sql = format!("USE {}", quote_ident(db, self.engine()));
-                let _ = sqlx::Executor::execute(&mut *conn, use_sql.as_str()).await;
-            }
-            if let Ok(cid) = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
-                .fetch_one(&mut *conn)
+            Ok(Self::rows_to_result(
+                idx,
+                effective_sql,
+                rows,
+                limit_opt,
+                stmt_start,
+            ))
+        } else {
+            let done = sqlx::Executor::execute(&mut *conn, effective_sql)
                 .await
-            {
-                self.active_conn_id.store(cid, Ordering::SeqCst);
-            }
-
-            let out = if select_mode {
-                let rows = sqlx::query(effective_sql)
-                    .fetch_all(&mut *conn)
-                    .await
-                    .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-                Self::rows_to_result(idx, effective_sql, rows, opts.limit, stmt_start)
-            } else {
-                let done = sqlx::Executor::execute(&mut *conn, effective_sql)
-                    .await
-                    .map_err(|e| AppError::from_sqlx(e, self.label()))?;
-                let affected = done.rows_affected();
-                StatementResult {
-                    statement_index: idx,
-                    sql: effective_sql.to_string(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    affected_rows: Some(affected),
-                    duration_ms: stmt_start.elapsed().as_millis() as u64,
-                    message: format!("Affected {} row(s)", affected),
-                    is_query: false,
-                }
-            };
-            self.active_conn_id.store(0, Ordering::SeqCst);
-            Ok(out)
+                .map_err(|e| AppError::from_sqlx(e, self.label()))?;
+            let affected = done.rows_affected();
+            Ok(StatementResult {
+                statement_index: idx,
+                sql: effective_sql.to_string(),
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: Some(affected),
+                duration_ms: stmt_start.elapsed().as_millis() as u64,
+                message: format!("Affected {} row(s)", affected),
+                is_query: false,
+            })
         }
     }
 
@@ -924,8 +868,50 @@ impl DriverSession for MysqlSession {
         cancel: CancellationToken,
     ) -> AppResult<Vec<StatementResult>> {
         let statements = split_sql_statements(sql);
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
         let timeout_dur = Duration::from_secs(opts.timeout_secs.unwrap_or(30).max(1) as u64);
         let mut results = Vec::with_capacity(statements.len());
+
+        // Hold a single connection across the whole batch so TEMPORARY TABLEs and session variables persist.
+        let tx_guard = self.tx_conn.lock().await;
+        let mut pooled_conn = if tx_guard.is_none() {
+            drop(tx_guard);
+            Some(
+                self.pool
+                    .acquire()
+                    .await
+                    .map_err(|e| AppError::from_sqlx(e, self.label()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut tx_guard = if pooled_conn.is_none() {
+            Some(self.tx_conn.lock().await)
+        } else {
+            None
+        };
+        let conn: &mut sqlx::MySqlConnection = if let Some(ref mut c) = pooled_conn {
+            &mut *c
+        } else if let Some(ref mut g) = tx_guard {
+            g.as_mut()
+                .ok_or_else(|| AppError::new(ErrorCategory::InternalError, "Transaction connection missing"))?
+        } else {
+            unreachable!()
+        };
+
+        if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
+            let use_sql = format!("USE {}", quote_ident(db, self.engine()));
+            let _ = sqlx::Executor::execute(&mut *conn, use_sql.as_str()).await;
+        }
+        if let Ok(cid) = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
+            .fetch_one(&mut *conn)
+            .await
+        {
+            self.active_conn_id.store(cid, Ordering::SeqCst);
+        }
 
         for (idx, stmt) in statements.into_iter().enumerate() {
             let effective_sql = if opts.explain_analyze {
@@ -948,9 +934,13 @@ impl DriverSession for MysqlSession {
                     let _ = self.cancel_running_query().await;
                     return Err(AppError::new(ErrorCategory::QueryCancelled, "Query cancelled by user.").with_engine(self.label()));
                 }
-                timed = tokio::time::timeout(timeout_dur, self.run_single_statement(idx, &effective_sql, select_mode, opts, stmt_start)) => {
+                timed = tokio::time::timeout(timeout_dur, self.run_on_conn(conn, idx, &effective_sql, select_mode, opts.limit, stmt_start)) => {
                     match timed {
-                        Ok(inner) => inner?,
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(e)) => {
+                            self.active_conn_id.store(0, Ordering::SeqCst);
+                            return Err(e);
+                        }
                         Err(_) => {
                             let _ = self.cancel_running_query().await;
                             return Err(AppError::new(ErrorCategory::QueryTimeout, "Query execution timed out.").with_engine(self.label()));
@@ -961,6 +951,7 @@ impl DriverSession for MysqlSession {
             results.push(res);
         }
 
+        self.active_conn_id.store(0, Ordering::SeqCst);
         Ok(results)
     }
 
