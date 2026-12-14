@@ -90,7 +90,110 @@ const droppingObject = ref(false);
 type ExplorerContextTarget =
   | { kind: 'connection'; profile: ConnectionProfile }
   | { kind: 'database'; session: ActiveSessionInfo; dbName: string }
-  | { kind: 'object'; session: ActiveSessionInfo; obj: ObjectItem };
+  | { kind: 'object'; session: ActiveSessionInfo; obj: ObjectItem }
+  | { kind: 'multi-tables'; session: ActiveSessionInfo; tables: ObjectItem[] };
+
+// Multi-table selection state
+const selectedTablesMap = reactive<Record<string, ObjectItem>>({});
+const selectedTableScope = ref<string | null>(null);
+const lastSelectedTableKey = ref<string | null>(null);
+const confirmBulkTableAction = ref<{
+  session: ActiveSessionInfo;
+  action: 'truncate' | 'drop';
+  tables: ObjectItem[];
+} | null>(null);
+const runningBulkTableAction = ref(false);
+
+function tableScopeKey(sessionId: string, obj: ObjectItem): string {
+  return `${sessionId}::${obj.database ?? ''}::${obj.schema ?? ''}`;
+}
+
+function tableSelectionKey(sessionId: string, obj: ObjectItem): string {
+  return `${tableScopeKey(sessionId, obj)}::${obj.name}`;
+}
+
+const selectedTableItems = computed<ObjectItem[]>(() => Object.values(selectedTablesMap));
+
+function isTableSelected(sessionId: string, obj: ObjectItem): boolean {
+  return Boolean(selectedTablesMap[tableSelectionKey(sessionId, obj)]);
+}
+
+function clearTableSelection() {
+  Object.keys(selectedTablesMap).forEach((k) => delete selectedTablesMap[k]);
+  selectedTableScope.value = null;
+  lastSelectedTableKey.value = null;
+}
+
+function toggleTableSelect(
+  session: ActiveSessionInfo,
+  obj: ObjectItem,
+  allTables: ObjectItem[],
+  e: MouseEvent,
+) {
+  const scope = tableScopeKey(session.sessionId, obj);
+  if (selectedTableScope.value && selectedTableScope.value !== scope) {
+    clearTableSelection();
+  }
+  selectedTableScope.value = scope;
+
+  const key = tableSelectionKey(session.sessionId, obj);
+  if (e.shiftKey && lastSelectedTableKey.value) {
+    const idxA = allTables.findIndex((t) => tableSelectionKey(session.sessionId, t) === lastSelectedTableKey.value);
+    const idxB = allTables.findIndex((t) => tableSelectionKey(session.sessionId, t) === key);
+    if (idxA !== -1 && idxB !== -1) {
+      const start = Math.min(idxA, idxB);
+      const end = Math.max(idxA, idxB);
+      for (let i = start; i <= end; i++) {
+        const item = allTables[i];
+        selectedTablesMap[tableSelectionKey(session.sessionId, item)] = item;
+      }
+      lastSelectedTableKey.value = key;
+      return;
+    }
+  }
+
+  if (selectedTablesMap[key]) {
+    delete selectedTablesMap[key];
+    if (Object.keys(selectedTablesMap).length === 0) {
+      selectedTableScope.value = null;
+    }
+  } else {
+    selectedTablesMap[key] = obj;
+  }
+  lastSelectedTableKey.value = key;
+}
+
+function onTableRowClick(
+  session: ActiveSessionInfo,
+  obj: ObjectItem,
+  allTables: ObjectItem[],
+  e: MouseEvent,
+) {
+  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+    toggleTableSelect(session, obj, allTables, e);
+    return;
+  }
+  openTableData(session, obj);
+}
+
+function onObjectContextMenu(e: MouseEvent, session: ActiveSessionInfo, obj: ObjectItem) {
+  if (obj.kind === 'table') {
+    const scope = tableScopeKey(session.sessionId, obj);
+    if (
+      selectedTableScope.value === scope &&
+      selectedTableItems.value.length > 1 &&
+      isTableSelected(session.sessionId, obj)
+    ) {
+      openContextMenu(e, {
+        kind: 'multi-tables',
+        session,
+        tables: [...selectedTableItems.value],
+      });
+      return;
+    }
+  }
+  openContextMenu(e, { kind: 'object', session, obj });
+}
 
 type ExplorerContextMenu = ExplorerContextTarget & { x: number; y: number };
 
@@ -371,6 +474,38 @@ async function toggleDatabase(session: ActiveSessionInfo, dbName: string, forceO
   }
 }
 
+async function refreshDatabase(session: ActiveSessionInfo, dbName: string) {
+  const key = `${session.sessionId}::${dbName}`;
+  expandedDbs[key] = true;
+  loadingNode[key] = true;
+  try {
+    if (session.capabilities.supportsSchemas) {
+      const schemas = await connStore.loadSchemas(session.sessionId, dbName, true);
+      const expandedList = schemas.filter(
+        (s) => expandedSchemas[`${session.sessionId}::${dbName}::${s.name}`],
+      );
+      const targets =
+        expandedList.length > 0
+          ? expandedList.map((s) => s.name)
+          : schemas.length > 0
+            ? [schemas.find((s) => s.name === 'public')?.name ?? schemas[0].name]
+            : [];
+      for (const schName of targets) {
+        expandedSchemas[`${session.sessionId}::${dbName}::${schName}`] = true;
+        await connStore.loadObjects(session.sessionId, dbName, schName, true);
+      }
+    } else {
+      await connStore.loadObjects(session.sessionId, dbName, dbName, true);
+      expandedCategories[`${key}::tables`] = true;
+    }
+    toasts.push({ kind: 'info', title: `Refreshed '${dbName}'` });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  } finally {
+    loadingNode[key] = false;
+  }
+}
+
 async function toggleSchema(session: ActiveSessionInfo, dbName: string, schemaName: string) {
   const sKey = `${session.sessionId}::${dbName}::${schemaName}`;
   const next = !expandedSchemas[sKey];
@@ -519,6 +654,87 @@ function copyQualifiedName(session: ActiveSessionInfo, item: ObjectItem) {
   const text = ns ? `${q}${ns}${q}.${q}${item.name}${q}` : `${q}${item.name}${q}`;
   navigator.clipboard.writeText(text);
   toasts.push({ kind: 'info', title: `Copied ${text}` });
+}
+
+function copyMultipleTableNames(session: ActiveSessionInfo, tables: ObjectItem[], qualified: boolean) {
+  const q = session.capabilities.identifierQuote;
+  const text = tables
+    .map((item) => {
+      if (!qualified) return item.name;
+      const ns = session.capabilities.supportsSchemas ? item.schema : item.database;
+      return ns ? `${q}${ns}${q}.${q}${item.name}${q}` : `${q}${item.name}${q}`;
+    })
+    .join('\n');
+  navigator.clipboard.writeText(text);
+  toasts.push({
+    kind: 'info',
+    title: `Copied ${tables.length} table ${qualified ? 'qualified names' : 'names'}`,
+  });
+}
+
+async function generateMultiTableDdl(session: ActiveSessionInfo, tables: ObjectItem[]) {
+  try {
+    const ddls: string[] = [];
+    for (const item of tables) {
+      const ddl = await backendApi.inspectObjectDdl(
+        session.sessionId,
+        item.kind,
+        item.name,
+        item.database,
+        item.schema,
+      );
+      ddls.push(ddl);
+    }
+    workspaceStore.newSqlTab({
+      title: `DDL: ${tables.length} tables`,
+      sql: ddls.join('\n\n'),
+      sessionId: session.sessionId,
+      database: tables[0]?.database ?? connStore.activeDatabase,
+      schema: tables[0]?.schema ?? connStore.activeSchema,
+    });
+  } catch (e) {
+    toasts.push({ kind: 'error', title: normalizeAppError(e).message });
+  }
+}
+
+async function submitBulkTableAction() {
+  if (!confirmBulkTableAction.value) return;
+  runningBulkTableAction.value = true;
+  const { session, action, tables } = confirmBulkTableAction.value;
+  let ok = 0;
+  let fail = 0;
+  try {
+    for (const tbl of tables) {
+      try {
+        await backendApi.dropDatabaseObject(
+          session.sessionId,
+          action === 'truncate' ? 'truncate_table' : 'table',
+          tbl.name,
+          tbl.database,
+          tbl.schema,
+        );
+        ok += 1;
+      } catch {
+        fail += 1;
+      }
+    }
+    if (action === 'drop' && tables[0]) {
+      await connStore.loadObjects(
+        session.sessionId,
+        tables[0].database,
+        tables[0].schema ?? tables[0].database,
+        true,
+      );
+      clearTableSelection();
+    }
+    confirmBulkTableAction.value = null;
+    toasts.push({
+      kind: fail > 0 ? 'warning' : 'success',
+      title: `${action === 'truncate' ? 'Truncate' : 'Drop'} selesai: ${ok} berhasil${fail > 0 ? `, ${fail} gagal` : ''}`,
+    });
+  } finally {
+    runningBulkTableAction.value = false;
+  }
 }
 
 async function handleDuplicate(profile: ConnectionProfile) {
@@ -722,6 +938,19 @@ async function confirmDeleteNow() {
           @click="connStore.clearAllFailedConnections()"
         >
           Clear All
+        </button>
+      </div>
+
+      <div v-if="selectedTableItems.length > 0" class="px-2.5 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 flex items-center justify-between gap-2 text-[11px]">
+        <span class="text-blue-600 dark:text-blue-300 font-semibold truncate">
+          {{ selectedTableItems.length }} tabel dipilih (klik kanan untuk aksi)
+        </span>
+        <button
+          type="button"
+          class="text-slate-500 hover:text-rose-500 shrink-0 font-medium"
+          @click="clearTableSelection"
+        >
+          Clear
         </button>
       </div>
 
@@ -1002,36 +1231,22 @@ async function confirmDeleteNow() {
                 <div class="hidden group-hover/db:flex items-center gap-0.5">
                   <button
                     type="button"
+                    title="Refresh Database"
+                    class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
+                    @click="refreshDatabase(sessionForProfile(prof.id)!, db.name)"
+                  >
+                    <RefreshCw
+                      class="w-3 h-3 text-blue-500"
+                      :class="loadingNode[`${sessionForProfile(prof.id)!.sessionId}::${db.name}`] ? 'animate-spin' : ''"
+                    />
+                  </button>
+                  <button
+                    type="button"
                     title="New Table in this Database"
                     class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
                     @click="workspaceStore.openTableDesignerTab(sessionForProfile(prof.id)!.sessionId, { database: db.name })"
                   >
                     <Plus class="w-3 h-3 text-emerald-500" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Open ERD Diagram"
-                    class="p-0.5 rounded hover:bg-slate-300 dark:hover:bg-slate-700"
-                    @click="workspaceStore.openErdTab(sessionForProfile(prof.id)!.sessionId, db.name)"
-                  >
-                    <Network class="w-3 h-3 text-cyan-500" />
-                  </button>
-                  <button
-                    v-if="sessionForProfile(prof.id)!.capabilities.supportsDatabases"
-                    type="button"
-                    title="Drop Database"
-                    class="p-0.5 rounded hover:bg-rose-500/20 text-rose-500"
-                    @click="
-                      confirmDropObject = {
-                        session: sessionForProfile(prof.id)!,
-                        kind: 'database',
-                        name: db.name,
-                        database: null,
-                        schema: null,
-                      }
-                    "
-                  >
-                    <Trash2 class="w-3 h-3" />
                   </button>
                 </div>
                 <span v-if="db.sizeBytes" class="text-[10px] text-slate-400 ml-1">
@@ -1117,11 +1332,29 @@ async function confirmDeleteNow() {
                           <div
                             v-for="obj in cat.items"
                             :key="obj.name"
-                            class="group/obj flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
-                            @click="cat.key === 'tables' || cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : generateTableDdl(sessionForProfile(prof.id)!, obj)"
-                            @contextmenu.prevent.stop="openContextMenu($event, { kind: 'object', session: sessionForProfile(prof.id)!, obj })"
+                            class="group/obj flex items-center justify-between px-2 py-1 rounded cursor-pointer"
+                            :class="
+                              cat.key === 'tables' && isTableSelected(sessionForProfile(prof.id)!.sessionId, obj)
+                                ? 'bg-blue-500/15 text-blue-600 dark:text-blue-300 font-medium'
+                                : 'hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                            "
+                            @click="cat.key === 'tables' ? onTableRowClick(sessionForProfile(prof.id)!, obj, cat.items, $event) : cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : generateTableDdl(sessionForProfile(prof.id)!, obj)"
+                            @contextmenu.prevent.stop="onObjectContextMenu($event, sessionForProfile(prof.id)!, obj)"
                           >
                             <div class="flex items-center gap-1.5 min-w-0">
+                              <input
+                                v-if="cat.key === 'tables'"
+                                type="checkbox"
+                                class="rounded cursor-pointer accent-blue-500 shrink-0 transition-opacity"
+                                :class="
+                                  isTableSelected(sessionForProfile(prof.id)!.sessionId, obj) || selectedTableItems.length > 0
+                                    ? 'opacity-100'
+                                    : 'opacity-0 group-hover/obj:opacity-100'
+                                "
+                                title="Pilih tabel (Shift+Klik untuk rentang · Ctrl+Klik di baris)"
+                                :checked="isTableSelected(sessionForProfile(prof.id)!.sessionId, obj)"
+                                @click.stop="toggleTableSelect(sessionForProfile(prof.id)!, obj, cat.items, $event)"
+                              />
                               <Table2 v-if="cat.key === 'tables'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                               <Eye v-else-if="cat.key === 'views'" class="w-3.5 h-3.5 text-purple-400 shrink-0" />
                               <Zap v-else-if="cat.key === 'triggers'" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
@@ -1215,11 +1448,29 @@ async function confirmDeleteNow() {
                       <div
                         v-for="obj in cat.items"
                         :key="obj.name"
-                        class="group/obj flex items-center justify-between px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
-                        @click="cat.key === 'tables' || cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : copyQualifiedName(sessionForProfile(prof.id)!, obj)"
-                        @contextmenu.prevent.stop="openContextMenu($event, { kind: 'object', session: sessionForProfile(prof.id)!, obj })"
+                        class="group/obj flex items-center justify-between px-2 py-1 rounded cursor-pointer"
+                        :class="
+                          cat.key === 'tables' && isTableSelected(sessionForProfile(prof.id)!.sessionId, obj)
+                            ? 'bg-blue-500/15 text-blue-600 dark:text-blue-300 font-medium'
+                            : 'hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                        "
+                        @click="cat.key === 'tables' ? onTableRowClick(sessionForProfile(prof.id)!, obj, cat.items, $event) : cat.key === 'views' ? openTableData(sessionForProfile(prof.id)!, obj) : copyQualifiedName(sessionForProfile(prof.id)!, obj)"
+                        @contextmenu.prevent.stop="onObjectContextMenu($event, sessionForProfile(prof.id)!, obj)"
                       >
                         <div class="flex items-center gap-1.5 min-w-0">
+                          <input
+                            v-if="cat.key === 'tables'"
+                            type="checkbox"
+                            class="rounded cursor-pointer accent-blue-500 shrink-0 transition-opacity"
+                            :class="
+                              isTableSelected(sessionForProfile(prof.id)!.sessionId, obj) || selectedTableItems.length > 0
+                                ? 'opacity-100'
+                                : 'opacity-0 group-hover/obj:opacity-100'
+                            "
+                            title="Pilih tabel (Shift+Klik untuk rentang · Ctrl+Klik di baris)"
+                            :checked="isTableSelected(sessionForProfile(prof.id)!.sessionId, obj)"
+                            @click.stop="toggleTableSelect(sessionForProfile(prof.id)!, obj, cat.items, $event)"
+                          />
                           <Table2 v-if="cat.key === 'tables'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                           <Eye v-else-if="cat.key === 'views'" class="w-3.5 h-3.5 text-purple-400 shrink-0" />
                           <Zap v-else-if="cat.key === 'triggers'" class="w-3.5 h-3.5 text-amber-400 shrink-0" />
@@ -1522,10 +1773,10 @@ async function confirmDeleteNow() {
         <button
           type="button"
           class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-          @click="refreshSessionExplorer(ctxMenu.session)"
+          @click="refreshDatabase(ctxMenu.session, ctxMenu.dbName)"
         >
           <RefreshCw class="w-3.5 h-3.5 text-sky-500 shrink-0" />
-          <span>Refresh</span>
+          <span>Refresh Database</span>
         </button>
         <button
           type="button"
@@ -1568,6 +1819,79 @@ async function confirmDeleteNow() {
         >
           <Trash2 class="w-3.5 h-3.5 shrink-0" />
           <span>Drop Database</span>
+        </button>
+      </template>
+
+      <!-- Multi-Table Context Menu -->
+      <template v-else-if="ctxMenu.kind === 'multi-tables'">
+        <div class="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-blue-500">
+          {{ ctxMenu.tables.length }} tables selected
+        </div>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium flex items-center gap-2"
+          @click="
+            copyTableCtx = {
+              sourceSession: ctxMenu.session,
+              sourceDatabase: ctxMenu.tables[0]?.database ?? null,
+              sourceSchema: ctxMenu.tables[0]?.schema ?? null,
+              initialTables: ctxMenu.tables.map((t) => t.name),
+            }
+          "
+        >
+          <ArrowLeftRight class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy {{ ctxMenu.tables.length }} Tables To Different Host/DB…</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="generateMultiTableDdl(ctxMenu.session, ctxMenu.tables)"
+        >
+          <FileCode2 class="w-3.5 h-3.5 text-sky-500 shrink-0" />
+          <span>Generate CREATE SQL ({{ ctxMenu.tables.length }})</span>
+        </button>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="copyMultipleTableNames(ctxMenu.session, ctxMenu.tables, false)"
+        >
+          <Copy class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy Table Names</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+          @click="copyMultipleTableNames(ctxMenu.session, ctxMenu.tables, true)"
+        >
+          <Copy class="w-3.5 h-3.5 shrink-0" />
+          <span>Copy Qualified Names</span>
+        </button>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center gap-2"
+          @click="confirmBulkTableAction = { session: ctxMenu.session, action: 'truncate', tables: ctxMenu.tables }"
+        >
+          <Eraser class="w-3.5 h-3.5 shrink-0" />
+          <span>Truncate {{ ctxMenu.tables.length }} Tables</span>
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+          @click="confirmBulkTableAction = { session: ctxMenu.session, action: 'drop', tables: ctxMenu.tables }"
+        >
+          <Trash2 class="w-3.5 h-3.5 shrink-0" />
+          <span>Drop {{ ctxMenu.tables.length }} Tables</span>
+        </button>
+        <div class="my-1 border-t border-slate-200 dark:border-slate-800" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 flex items-center gap-2"
+          @click="clearTableSelection"
+        >
+          <X class="w-3.5 h-3.5 shrink-0" />
+          <span>Clear Selection</span>
         </button>
       </template>
 
@@ -1691,5 +2015,53 @@ async function confirmDeleteNow() {
 
     <!-- Copy Table(s) To Different Host/Database Modal -->
     <CopyTableModal :context="copyTableCtx" @close="copyTableCtx = null" />
+
+    <!-- Bulk Truncate / Drop Selected Tables Confirmation Modal -->
+    <div
+      v-if="confirmBulkTableAction"
+      class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div class="w-full max-w-md rounded-2xl border border-rose-500/40 bg-white dark:bg-surface-900 shadow-2xl p-5 space-y-4 text-xs">
+        <div class="flex items-start gap-3">
+          <div class="p-2 rounded-full bg-rose-500/15 text-rose-500 shrink-0">
+            <AlertTriangle class="w-5 h-5" />
+          </div>
+          <div class="space-y-1">
+            <h3 class="font-bold text-sm text-slate-900 dark:text-white">
+              {{ confirmBulkTableAction.action === 'truncate' ? 'Truncate' : 'Drop' }} {{ confirmBulkTableAction.tables.length }} Tabel Terpilih?
+            </h3>
+            <p class="text-slate-600 dark:text-slate-300">
+              {{
+                confirmBulkTableAction.action === 'truncate'
+                  ? 'Semua baris data di tabel-tabel berikut akan dikosongkan:'
+                  : 'Tabel-tabel berikut beserta seluruh datanya akan dihapus permanen:'
+              }}
+            </p>
+            <div class="max-h-32 overflow-y-auto p-2 rounded-lg bg-slate-100 dark:bg-surface-950 font-mono text-[11px] space-y-0.5">
+              <div v-for="t in confirmBulkTableAction.tables" :key="t.name">{{ t.name }}</div>
+            </div>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            :disabled="runningBulkTableAction"
+            class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+            @click="confirmBulkTableAction = null"
+          >
+            Batal
+          </button>
+          <button
+            type="button"
+            :disabled="runningBulkTableAction"
+            class="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
+            @click="submitBulkTableAction"
+          >
+            <Loader2 v-if="runningBulkTableAction" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ confirmBulkTableAction.action === 'truncate' ? 'Truncate Semua' : 'Drop Semua' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
   </aside>
 </template>

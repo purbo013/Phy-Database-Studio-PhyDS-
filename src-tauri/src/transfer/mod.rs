@@ -758,7 +758,177 @@ fn target_opts(db: &Option<String>) -> QueryOptions {
     }
 }
 
-const MAX_ROWS_PER_INSERT: usize = 500;
+const MAX_ROWS_PER_INSERT: usize = 1000;
+const MAX_INSERT_SQL_BYTES: usize = 1_500_000;
+
+fn source_opts(db: &Option<String>) -> QueryOptions {
+    QueryOptions {
+        database: db.clone(),
+        limit: None,
+        timeout_secs: Some(300),
+        confirmed_destructive: false,
+        explain: false,
+        explain_analyze: false,
+    }
+}
+
+fn wrap_transaction_sql(tgt_engine: DatabaseEngine, statements: &[String]) -> String {
+    let body = statements.join("\n");
+    match tgt_engine {
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            format!("START TRANSACTION;\n{}\nCOMMIT;", body)
+        }
+        DatabaseEngine::Mssql => format!("BEGIN TRANSACTION;\n{}\nCOMMIT;", body),
+        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb | DatabaseEngine::Sqlite => {
+            format!("BEGIN;\n{}\nCOMMIT;", body)
+        }
+    }
+}
+
+fn build_insert_chunks(
+    rows: &[Vec<Value>],
+    transferable: &[&PlannedCol],
+    col_idx: &[usize],
+    tgt_engine: DatabaseEngine,
+    fq: &str,
+    col_list: &str,
+    has_identity: bool,
+) -> Vec<(usize, String)> {
+    let mut chunks = Vec::new();
+    let prefix = format!("INSERT INTO {} ({}) VALUES ", fq, col_list);
+    let mut current_values: Vec<String> = Vec::new();
+    let mut current_bytes = prefix.len() + 2;
+
+    for row in rows {
+        let cells: Vec<String> = transferable
+            .iter()
+            .zip(col_idx)
+            .map(|(c, i)| {
+                sql_literal(
+                    tgt_engine,
+                    row.get(*i).unwrap_or(&Value::Null),
+                    c.kind == Kind::Bool,
+                )
+            })
+            .collect();
+        let row_sql = format!("({})", cells.join(", "));
+        let add_bytes = row_sql.len() + 2;
+
+        if !current_values.is_empty()
+            && (current_values.len() >= MAX_ROWS_PER_INSERT
+                || current_bytes + add_bytes > MAX_INSERT_SQL_BYTES)
+        {
+            let count = current_values.len();
+            let insert = format!("{}{};", prefix, current_values.join(", "));
+            let script = if has_identity {
+                format!(
+                    "SET IDENTITY_INSERT {fq} ON; {insert} SET IDENTITY_INSERT {fq} OFF;",
+                    fq = fq,
+                    insert = insert
+                )
+            } else {
+                insert
+            };
+            chunks.push((count, script));
+            current_values.clear();
+            current_bytes = prefix.len() + 2;
+        }
+
+        current_bytes += add_bytes;
+        current_values.push(row_sql);
+    }
+
+    if !current_values.is_empty() {
+        let count = current_values.len();
+        let insert = format!("{}{};", prefix, current_values.join(", "));
+        let script = if has_identity {
+            format!(
+                "SET IDENTITY_INSERT {fq} ON; {insert} SET IDENTITY_INSERT {fq} OFF;",
+                fq = fq,
+                insert = insert
+            )
+        } else {
+            insert
+        };
+        chunks.push((count, script));
+    }
+
+    chunks
+}
+
+async fn fetch_transfer_page(
+    src: &ManagedSession,
+    src_ref: &TableRef,
+    src_opts: &QueryOptions,
+    select_col_list: &str,
+    keyset_pk_col: Option<&str>,
+    last_pk_literal: Option<&str>,
+    sort_col: Option<&str>,
+    offset: u64,
+    page_size: u32,
+    cancel: &CancellationToken,
+) -> AppResult<(Vec<String>, Vec<Vec<Value>>)> {
+    let src_engine = src.profile.engine;
+    if src_engine == DatabaseEngine::Mssql {
+        let page_no = (offset / (page_size as u64)).saturating_add(1) as u32;
+        let page = src
+            .driver_session
+            .preview_table_data(&DataPreviewRequest {
+                table: src_ref.clone(),
+                page: page_no,
+                page_size,
+                sort: sort_col.map(|c| SortSpec {
+                    column: c.to_string(),
+                    direction: "ASC".into(),
+                }),
+                filter: None,
+                quick_search: None,
+            })
+            .await?;
+        let cols = page.columns.into_iter().map(|c| c.name).collect();
+        return Ok((cols, page.rows));
+    }
+
+    let src_fq = qualified_table_name(src_ref, src_engine);
+    let sql = if let Some(pk) = keyset_pk_col {
+        let pk_q = quote_ident(pk, src_engine);
+        if let Some(last_lit) = last_pk_literal {
+            format!(
+                "SELECT {} FROM {} WHERE {} > {} ORDER BY {} ASC LIMIT {};",
+                select_col_list, src_fq, pk_q, last_lit, pk_q, page_size
+            )
+        } else {
+            format!(
+                "SELECT {} FROM {} ORDER BY {} ASC LIMIT {};",
+                select_col_list, src_fq, pk_q, page_size
+            )
+        }
+    } else if let Some(pk) = sort_col {
+        let pk_q = quote_ident(pk, src_engine);
+        format!(
+            "SELECT {} FROM {} ORDER BY {} ASC LIMIT {} OFFSET {};",
+            select_col_list, src_fq, pk_q, page_size, offset
+        )
+    } else {
+        format!(
+            "SELECT {} FROM {} LIMIT {} OFFSET {};",
+            select_col_list, src_fq, page_size, offset
+        )
+    };
+
+    let mut stmts = src
+        .driver_session
+        .execute_query(&sql, src_opts, cancel.clone())
+        .await?;
+    let first = stmts.drain(..).next().ok_or_else(|| {
+        AppError::new(
+            ErrorCategory::InternalError,
+            "Source query returned no result set.",
+        )
+    })?;
+    let cols = first.columns.into_iter().map(|c| c.name).collect();
+    Ok((cols, first.rows))
+}
 
 pub type TransferProgressMap = Mutex<HashMap<String, TransferProgressSnapshot>>;
 
@@ -832,6 +1002,8 @@ fn sanitize_zero_dates_in_sql(sql: &str) -> (String, bool) {
 async fn transfer_one(
     src: &ManagedSession,
     tgt: &ManagedSession,
+    src_ver: &str,
+    tgt_ver: &str,
     req: &DataTransferRequest,
     spec: &DataTransferTableSpec,
     estimates: &HashMap<String, u64>,
@@ -839,6 +1011,7 @@ async fn transfer_one(
     log: &mut TableTransferLog,
     progress: Option<(&TransferProgressMap, &str, usize)>,
 ) -> AppResult<()> {
+    let src_engine = src.profile.engine;
     let tgt_engine = tgt.profile.engine;
     let tp = plan_table(
         src,
@@ -863,26 +1036,12 @@ async fn transfer_one(
 
     // Detect engine/version differences (e.g. MySQL 5 vs MySQL 8) and relax MySQL session guards
     let is_mysql_tgt = matches!(tgt_engine, DatabaseEngine::Mysql | DatabaseEngine::Mariadb);
-    let src_ver = src
-        .driver_session
-        .get_server_info()
-        .await
-        .ok()
-        .map(|s| s.version)
-        .unwrap_or_default();
-    let tgt_ver = tgt
-        .driver_session
-        .get_server_info()
-        .await
-        .ok()
-        .map(|s| s.version)
-        .unwrap_or_default();
-    let src_maj = major_version_from_str(&src_ver);
-    let tgt_maj = major_version_from_str(&tgt_ver);
-    if src.profile.engine != tgt_engine {
+    let src_maj = major_version_from_str(src_ver);
+    let tgt_maj = major_version_from_str(tgt_ver);
+    if src_engine != tgt_engine {
         log.warnings.push(format!(
             "Lintas engine ({:?} → {:?}): tipe kolom & sintaks DDL disesuaikan otomatis.",
-            src.profile.engine, tgt_engine
+            src_engine, tgt_engine
         ));
     } else if src_maj.is_some() && tgt_maj.is_some() && src_maj != tgt_maj {
         log.warnings.push(format!(
@@ -894,12 +1053,8 @@ async fn transfer_one(
     if is_mysql_tgt {
         let _ = tgt
             .driver_session
-            .execute_query("SET FOREIGN_KEY_CHECKS = 0;", &opts, cancel.clone())
-            .await;
-        let _ = tgt
-            .driver_session
             .execute_query(
-                "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO';",
+                "SET FOREIGN_KEY_CHECKS = 0; SET UNIQUE_CHECKS = 0; SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO';",
                 &opts,
                 cancel.clone(),
             )
@@ -930,7 +1085,11 @@ async fn transfer_one(
             if is_mysql_tgt {
                 let _ = tgt
                     .driver_session
-                    .execute_query("SET FOREIGN_KEY_CHECKS = 1;", &opts, CancellationToken::new())
+                    .execute_query(
+                        "SET FOREIGN_KEY_CHECKS = 1; SET UNIQUE_CHECKS = 1;",
+                        &opts,
+                        CancellationToken::new(),
+                    )
                     .await;
             }
             return Err(AppError::validation(format!(
@@ -1017,42 +1176,68 @@ async fn transfer_one(
         .map(|c| quote_ident(&c.name, tgt_engine))
         .collect::<Vec<_>>()
         .join(", ");
+    let src_select_cols = transferable
+        .iter()
+        .map(|c| quote_ident(&c.name, src_engine))
+        .collect::<Vec<_>>()
+        .join(", ");
     let has_identity = tgt_engine == DatabaseEngine::Mssql && transferable.iter().any(|c| c.auto_inc);
 
     let page_size = req.batch_size.clamp(100, 5000);
-    let sort = if tp.source_structure.primary_key_columns.len() == 1 {
-        Some(SortSpec {
-            column: tp.source_structure.primary_key_columns[0].clone(),
-            direction: "ASC".into(),
-        })
+    let single_pk = if tp.source_structure.primary_key_columns.len() == 1 {
+        Some(tp.source_structure.primary_key_columns[0].as_str())
     } else {
         None
     };
+    let keyset_pk = single_pk.filter(|pk| {
+        transferable
+            .iter()
+            .find(|c| c.name == *pk)
+            .map(|c| matches!(c.kind, Kind::SmallInt | Kind::Int | Kind::BigInt))
+            .unwrap_or(false)
+    });
     let src_ref = tp.source_structure.table.clone();
+    let src_opts = source_opts(&req.source_database);
+
+    let (mut cur_cols, mut cur_rows) = fetch_transfer_page(
+        src,
+        &src_ref,
+        &src_opts,
+        &src_select_cols,
+        keyset_pk,
+        None,
+        single_pk,
+        0,
+        page_size,
+        cancel,
+    )
+    .await?;
 
     let mut page_no = 1u32;
-    loop {
+    let mut offset: u64 = 0;
+
+    while !cur_rows.is_empty() {
         if cancel.is_cancelled() {
             log.status = "cancelled".into();
+            if is_mysql_tgt {
+                let _ = tgt
+                    .driver_session
+                    .execute_query(
+                        "SET FOREIGN_KEY_CHECKS = 1; SET UNIQUE_CHECKS = 1;",
+                        &opts,
+                        CancellationToken::new(),
+                    )
+                    .await;
+            }
             return Ok(());
         }
-        let page = src
-            .driver_session
-            .preview_table_data(&DataPreviewRequest {
-                table: src_ref.clone(),
-                page: page_no,
-                page_size,
-                sort: sort.clone(),
-                filter: None,
-                quick_search: None,
-            })
-            .await?;
+
         let idx: Vec<usize> = transferable
             .iter()
             .map(|c| {
-                page.columns
+                cur_cols
                     .iter()
-                    .position(|m| m.name == c.name)
+                    .position(|m| m == &c.name)
                     .ok_or_else(|| {
                         AppError::new(
                             ErrorCategory::InternalError,
@@ -1062,124 +1247,186 @@ async fn transfer_one(
             })
             .collect::<AppResult<_>>()?;
 
-        let fetched = page.rows.len();
-        for chunk in page.rows.chunks(MAX_ROWS_PER_INSERT) {
-            if cancel.is_cancelled() {
-                log.status = "cancelled".into();
-                return Ok(());
-            }
-            let values: Vec<String> = chunk
-                .iter()
-                .map(|row| {
-                    let cells: Vec<String> = transferable
-                        .iter()
-                        .zip(&idx)
-                        .map(|(c, i)| {
-                            sql_literal(
-                                tgt_engine,
-                                row.get(*i).unwrap_or(&Value::Null),
-                                c.kind == Kind::Bool,
-                            )
-                        })
-                        .collect();
-                    format!("({})", cells.join(", "))
-                })
-                .collect();
-            let insert = format!("INSERT INTO {} ({}) VALUES {};", fq, col_list, values.join(", "));
-            let script = if has_identity {
-                format!(
-                    "SET IDENTITY_INSERT {fq} ON; {insert} SET IDENTITY_INSERT {fq} OFF;",
-                    fq = fq,
-                    insert = insert
-                )
-            } else {
-                insert
-            };
+        let fetched = cur_rows.len();
+        let has_more = fetched == page_size as usize;
+        let next_last_pk_lit = if has_more {
+            keyset_pk.and_then(|pk_name| {
+                let pos = cur_cols.iter().position(|m| m == pk_name)?;
+                let val = cur_rows.last()?.get(pos)?;
+                if val.is_null() {
+                    None
+                } else {
+                    Some(sql_literal(src_engine, val, false))
+                }
+            })
+        } else {
+            None
+        };
+        let next_offset = offset + fetched as u64;
 
-            match tgt
-                .driver_session
-                .execute_query(&script, &opts, cancel.clone())
-                .await
-            {
-                Ok(_) => log.rows_transferred += chunk.len() as u64,
-                Err(e) => {
-                    if has_identity {
-                        let _ = tgt
-                            .driver_session
-                            .execute_query(
-                                &format!("SET IDENTITY_INSERT {} OFF;", fq),
-                                &opts,
-                                CancellationToken::new(),
-                            )
-                            .await;
-                    }
-                    if e.category == ErrorCategory::QueryCancelled {
-                        log.status = "cancelled".into();
-                        if is_mysql_tgt {
+        let chunks = build_insert_chunks(
+            &cur_rows,
+            &transferable,
+            &idx,
+            tgt_engine,
+            &fq,
+            &col_list,
+            has_identity,
+        );
+
+        let can_tx_batch = !req.continue_on_error
+            || !matches!(tgt_engine, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb);
+        let tx_script = if can_tx_batch && !chunks.is_empty() {
+            let stmts: Vec<String> = chunks.iter().map(|(_, s)| s.clone()).collect();
+            Some(wrap_transaction_sql(tgt_engine, &stmts))
+        } else {
+            None
+        };
+
+        let insert_fut = async {
+            if let Some(ref batched_sql) = tx_script {
+                if tgt
+                    .driver_session
+                    .execute_query(batched_sql, &opts, cancel.clone())
+                    .await
+                    .is_ok()
+                {
+                    let total_in_page: usize = chunks.iter().map(|(c, _)| *c).sum();
+                    return Ok((total_in_page as u64, false));
+                }
+            }
+            // Fallback per-chunk (handles zero-date auto-heal, continue_on_error, or granular error)
+            let mut added = 0u64;
+            for (row_count, script) in &chunks {
+                if cancel.is_cancelled() {
+                    return Ok((added, true));
+                }
+                match tgt
+                    .driver_session
+                    .execute_query(script, &opts, cancel.clone())
+                    .await
+                {
+                    Ok(_) => added += *row_count as u64,
+                    Err(e) => {
+                        if has_identity {
                             let _ = tgt
                                 .driver_session
-                                .execute_query("SET FOREIGN_KEY_CHECKS = 1;", &opts, CancellationToken::new())
+                                .execute_query(
+                                    &format!("SET IDENTITY_INSERT {} OFF;", fq),
+                                    &opts,
+                                    CancellationToken::new(),
+                                )
                                 .await;
                         }
-                        return Ok(());
-                    }
-                    // Auto-heal MySQL 5 -> MySQL 8 zero dates ('0000-00-00')
-                    if is_mysql_tgt {
-                        let (sanitized, changed) = sanitize_zero_dates_in_sql(&script);
-                        if changed
-                            && tgt
-                                .driver_session
-                                .execute_query(&sanitized, &opts, cancel.clone())
-                                .await
-                                .is_ok()
-                        {
-                            log.rows_transferred += chunk.len() as u64;
-                            let note = "Nilai tanggal '0000-00-00' disesuaikan menjadi NULL agar diterima oleh MySQL target.".to_string();
-                            if !log.warnings.contains(&note) {
-                                log.warnings.push(note);
-                            }
-                            continue;
+                        if e.category == ErrorCategory::QueryCancelled {
+                            return Ok((added, true));
                         }
-                    }
-                    log.batches_failed += 1;
-                    if log.errors.len() < 20 {
-                        log.errors.push(format!(
-                            "Page {} batch failed ({} rows): {}",
-                            page_no,
-                            chunk.len(),
-                            e.message
-                        ));
-                    }
-                    if !req.continue_on_error {
-                        return Err(e);
+                        if is_mysql_tgt {
+                            let (sanitized, changed) = sanitize_zero_dates_in_sql(script);
+                            if changed
+                                && tgt
+                                    .driver_session
+                                    .execute_query(&sanitized, &opts, cancel.clone())
+                                    .await
+                                    .is_ok()
+                            {
+                                added += *row_count as u64;
+                                let note = "Nilai tanggal '0000-00-00' disesuaikan menjadi NULL agar diterima oleh MySQL target.".to_string();
+                                if !log.warnings.contains(&note) {
+                                    log.warnings.push(note);
+                                }
+                                continue;
+                            }
+                        }
+                        log.batches_failed += 1;
+                        if log.errors.len() < 20 {
+                            log.errors.push(format!(
+                                "Page {} batch failed ({} rows): {}",
+                                page_no, row_count, e.message
+                            ));
+                        }
+                        if !req.continue_on_error {
+                            return Err(e);
+                        }
                     }
                 }
             }
+            Ok((added, false))
+        };
 
-            if let Some((map, jid, t_idx)) = progress {
-                update_transfer_progress(Some((map, jid)), |p| {
-                    if let Some(tp) = p.tables.get_mut(t_idx) {
-                        let prev = tp.rows_transferred;
-                        tp.rows_transferred = log.rows_transferred;
-                        tp.batches_failed = log.batches_failed;
-                        tp.error_summary = log.errors.last().cloned();
-                        if log.rows_transferred > prev {
-                            p.total_rows_transferred += log.rows_transferred - prev;
-                        }
-                    }
-                });
+        let prefetch_fut = async {
+            if has_more && !cancel.is_cancelled() {
+                let effective_keyset = if next_last_pk_lit.is_some() { keyset_pk } else { None };
+                fetch_transfer_page(
+                    src,
+                    &src_ref,
+                    &src_opts,
+                    &src_select_cols,
+                    effective_keyset,
+                    next_last_pk_lit.as_deref(),
+                    single_pk,
+                    next_offset,
+                    page_size,
+                    cancel,
+                )
+                .await
+                .map(Some)
+            } else {
+                Ok(None)
             }
+        };
+
+        let (insert_res, prefetch_res) = tokio::join!(insert_fut, prefetch_fut);
+        let (added, was_cancelled) = insert_res?;
+        log.rows_transferred += added;
+
+        if let Some((map, jid, t_idx)) = progress {
+            update_transfer_progress(Some((map, jid)), |p| {
+                if let Some(tp) = p.tables.get_mut(t_idx) {
+                    let prev = tp.rows_transferred;
+                    tp.rows_transferred = log.rows_transferred;
+                    tp.batches_failed = log.batches_failed;
+                    tp.error_summary = log.errors.last().cloned();
+                    if log.rows_transferred > prev {
+                        p.total_rows_transferred += log.rows_transferred - prev;
+                    }
+                }
+            });
         }
 
-        if (fetched as u32) < page_size {
-            break;
+        if was_cancelled {
+            log.status = "cancelled".into();
+            if is_mysql_tgt {
+                let _ = tgt
+                    .driver_session
+                    .execute_query(
+                        "SET FOREIGN_KEY_CHECKS = 1; SET UNIQUE_CHECKS = 1;",
+                        &opts,
+                        CancellationToken::new(),
+                    )
+                    .await;
+            }
+            return Ok(());
         }
-        page_no += 1;
+
+        match prefetch_res? {
+            Some((next_cols, next_rows)) => {
+                cur_cols = next_cols;
+                cur_rows = next_rows;
+                offset = next_offset;
+                page_no += 1;
+            }
+            None => break,
+        }
     }
     if is_mysql_tgt {
         let _ = tgt
             .driver_session
-            .execute_query("SET FOREIGN_KEY_CHECKS = 1;", &opts, CancellationToken::new())
+            .execute_query(
+                "SET FOREIGN_KEY_CHECKS = 1; SET UNIQUE_CHECKS = 1;",
+                &opts,
+                CancellationToken::new(),
+            )
             .await;
     }
     Ok(())
@@ -1212,6 +1459,20 @@ pub async fn execute_transfer(
 
     let started = Instant::now();
     let estimates = row_estimates(src, &req.source_database, &req.source_schema).await;
+    let src_ver = src
+        .driver_session
+        .get_server_info()
+        .await
+        .ok()
+        .map(|s| s.version)
+        .unwrap_or_default();
+    let tgt_ver = tgt
+        .driver_session
+        .get_server_info()
+        .await
+        .ok()
+        .map(|s| s.version)
+        .unwrap_or_default();
 
     if let Some(map) = progress {
         let initial_tables: Vec<TransferTableProgress> = req
@@ -1300,7 +1561,20 @@ pub async fn execute_transfer(
         });
 
         let table_prog = progress.map(|m| (m, job_id, t_idx));
-        match transfer_one(src, tgt, req, spec, &estimates, &cancel, &mut log, table_prog).await {
+        match transfer_one(
+            src,
+            tgt,
+            &src_ver,
+            &tgt_ver,
+            req,
+            spec,
+            &estimates,
+            &cancel,
+            &mut log,
+            table_prog,
+        )
+        .await
+        {
             Ok(()) => {
                 if log.status == "cancelled" {
                     cancelled = true;

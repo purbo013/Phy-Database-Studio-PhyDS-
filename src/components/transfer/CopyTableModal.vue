@@ -31,6 +31,7 @@ export interface CopyTableLaunchContext {
   sourceDatabase: string | null;
   sourceSchema: string | null;
   initialTable?: string | null;
+  initialTables?: string[];
 }
 
 const props = defineProps<{
@@ -197,7 +198,12 @@ watch(
         ctx.sourceSchema,
       );
       tableNames.value = objs.tables.map((t) => t.name);
-      if (ctx.initialTable && tableNames.value.includes(ctx.initialTable)) {
+      if (ctx.initialTables && ctx.initialTables.length > 0) {
+        const set = new Set(ctx.initialTables);
+        tableNames.value.forEach((t) => {
+          if (set.has(t)) selected[t] = true;
+        });
+      } else if (ctx.initialTable && tableNames.value.includes(ctx.initialTable)) {
         selected[ctx.initialTable] = true;
       } else if (!ctx.initialTable) {
         tableNames.value.forEach((t) => (selected[t] = true));
@@ -315,7 +321,7 @@ async function runCopyNow() {
       createTargetIfMissing: true,
       dropTargetFirst: dropIfExists.value,
       truncateTargetFirst: false,
-      batchSize: useBulkInsert.value ? 500 : 1,
+      batchSize: useBulkInsert.value ? 2000 : 100,
       continueOnError: continueOnError.value,
       confirmedDestructive: true,
     });
