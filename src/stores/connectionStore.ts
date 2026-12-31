@@ -37,6 +37,7 @@ export const useConnectionStore = defineStore('connections', () => {
   const connectingProfileId = ref<string | null>(null);
   const initializing = ref<boolean>(true);
   const explorerCache = ref<Record<string, SessionExplorerCache>>({});
+  const sessionContextMap = ref<Record<string, { database: string | null; schema: string | null }>>({});
 
   function loadSavedFailed(): Record<string, { message: string; at: string }> {
     try {
@@ -112,15 +113,32 @@ export const useConnectionStore = defineStore('connections', () => {
   }
 
   function selectSession(sessionId: string) {
+    if (activeSessionId.value && activeSessionId.value !== sessionId) {
+      sessionContextMap.value[activeSessionId.value] = {
+        database: activeDatabase.value,
+        schema: activeSchema.value,
+      };
+    }
     activeSessionId.value = sessionId;
     const found = sessions.value.find((s) => s.sessionId === sessionId);
-    if (found) {
+    const savedCtx = sessionContextMap.value[sessionId];
+    if (savedCtx) {
+      activeDatabase.value = savedCtx.database;
+      activeSchema.value = savedCtx.schema;
+      selectedObject.value = activeDatabase.value
+        ? { kind: 'database', database: activeDatabase.value }
+        : null;
+    } else if (found) {
       activeDatabase.value = found.server.activeDatabase ?? null;
       activeSchema.value = found.capabilities.supportsSchemas
         ? found.server.engine === 'mssql'
           ? 'dbo'
           : 'public'
         : found.server.activeDatabase ?? null;
+      sessionContextMap.value[sessionId] = {
+        database: activeDatabase.value,
+        schema: activeSchema.value,
+      };
       selectedObject.value = activeDatabase.value
         ? { kind: 'database', database: activeDatabase.value }
         : null;
@@ -150,14 +168,16 @@ export const useConnectionStore = defineStore('connections', () => {
     profiles.value = await backendApi.listConnectionProfiles();
   }
 
-  async function connect(profileId: string): Promise<ActiveSessionInfo | null> {
+  async function connect(profileId: string, opts?: { forceNew?: boolean }): Promise<ActiveSessionInfo | null> {
     const toasts = useToastStore();
     connectingProfileId.value = profileId;
     try {
-      const existing = sessions.value.find((s) => s.profileId === profileId);
-      if (existing) {
-        selectSession(existing.sessionId);
-        return existing;
+      if (!opts?.forceNew) {
+        const existing = sessions.value.find((s) => s.profileId === profileId);
+        if (existing) {
+          selectSession(existing.sessionId);
+          return existing;
+        }
       }
       const session = await backendApi.connectProfile(profileId);
       clearFailedConnection(profileId);
@@ -228,10 +248,18 @@ export const useConnectionStore = defineStore('connections', () => {
   async function disconnect(sessionId: string) {
     await backendApi.disconnectSession(sessionId);
     delete explorerCache.value[sessionId];
+    delete sessionContextMap.value[sessionId];
     sessions.value = sessions.value.filter((s) => s.sessionId !== sessionId);
     if (activeSessionId.value === sessionId) {
-      activeSessionId.value = sessions.value[0]?.sessionId ?? null;
-      activeDatabase.value = sessions.value[0]?.server.activeDatabase ?? null;
+      const next = sessions.value[0];
+      if (next) {
+        selectSession(next.sessionId);
+      } else {
+        activeSessionId.value = null;
+        activeDatabase.value = null;
+        activeSchema.value = null;
+        selectedObject.value = null;
+      }
     }
   }
 
@@ -332,6 +360,7 @@ export const useConnectionStore = defineStore('connections', () => {
     connectingProfileId,
     initializing,
     explorerCache,
+    sessionContextMap,
     failedConnections,
     clearFailedConnection,
     clearAllFailedConnections,

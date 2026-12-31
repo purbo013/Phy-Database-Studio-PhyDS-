@@ -48,6 +48,19 @@ pub trait DriverSession: Send + Sync {
         opts: &QueryOptions,
         cancel: CancellationToken,
     ) -> AppResult<Vec<StatementResult>>;
+    async fn execute_raw_batch(
+        &self,
+        statements: &[String],
+        opts: &QueryOptions,
+        cancel: CancellationToken,
+    ) -> AppResult<()> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        let joined = statements.join("\n");
+        self.execute_query(&joined, opts, cancel).await?;
+        Ok(())
+    }
     async fn cancel_running_query(&self) -> AppResult<()>;
     async fn begin_transaction(&self) -> AppResult<()>;
     async fn commit_transaction(&self) -> AppResult<()>;

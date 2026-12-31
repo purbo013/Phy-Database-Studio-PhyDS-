@@ -955,6 +955,71 @@ impl DriverSession for MysqlSession {
         Ok(results)
     }
 
+    async fn execute_raw_batch(
+        &self,
+        statements: &[String],
+        opts: &QueryOptions,
+        cancel: CancellationToken,
+    ) -> AppResult<()> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        let timeout_dur = Duration::from_secs(opts.timeout_secs.unwrap_or(300).max(1) as u64);
+
+        let tx_guard = self.tx_conn.lock().await;
+        let mut pooled_conn = if tx_guard.is_none() {
+            drop(tx_guard);
+            Some(
+                self.pool
+                    .acquire()
+                    .await
+                    .map_err(|e| AppError::from_sqlx(e, self.label()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut tx_guard = if pooled_conn.is_none() {
+            Some(self.tx_conn.lock().await)
+        } else {
+            None
+        };
+        let conn: &mut sqlx::MySqlConnection = if let Some(ref mut c) = pooled_conn {
+            &mut *c
+        } else if let Some(ref mut g) = tx_guard {
+            g.as_mut()
+                .ok_or_else(|| AppError::new(ErrorCategory::InternalError, "Transaction connection missing"))?
+        } else {
+            unreachable!()
+        };
+
+        if let Some(db) = opts.database.as_deref().filter(|s| !s.trim().is_empty()) {
+            let use_sql = format!("USE {}", quote_ident(db, self.engine()));
+            let _ = sqlx::Executor::execute(&mut *conn, use_sql.as_str()).await;
+        }
+
+        for stmt in statements {
+            if cancel.is_cancelled() {
+                return Err(AppError::new(ErrorCategory::QueryCancelled, "Query cancelled by user.").with_engine(self.label()));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AppError::new(ErrorCategory::QueryCancelled, "Query cancelled by user.").with_engine(self.label()));
+                }
+                timed = tokio::time::timeout(timeout_dur, sqlx::Executor::execute(&mut *conn, stmt.as_str())) => {
+                    match timed {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => return Err(AppError::from_sqlx(e, self.label())),
+                        Err(_) => {
+                            return Err(AppError::new(ErrorCategory::QueryTimeout, "Query execution timed out.").with_engine(self.label()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn cancel_running_query(&self) -> AppResult<()> {
         let cid = self.active_conn_id.swap(0, Ordering::SeqCst);
         if cid > 0 {

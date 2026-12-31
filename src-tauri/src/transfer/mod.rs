@@ -758,8 +758,42 @@ fn target_opts(db: &Option<String>) -> QueryOptions {
     }
 }
 
-const MAX_ROWS_PER_INSERT: usize = 1000;
-const MAX_INSERT_SQL_BYTES: usize = 1_500_000;
+const MAX_ROWS_PER_INSERT: usize = 2500;
+const DEFAULT_MAX_INSERT_SQL_BYTES: usize = 3_500_000;
+const PARALLEL_TABLE_WORKERS: usize = 4;
+
+async fn detect_max_insert_bytes(tgt: &ManagedSession) -> usize {
+    if !matches!(
+        tgt.profile.engine,
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb
+    ) {
+        return DEFAULT_MAX_INSERT_SQL_BYTES;
+    }
+    let opts = target_opts(&None);
+    if let Ok(stmts) = tgt
+        .driver_session
+        .execute_query(
+            "SHOW VARIABLES LIKE 'max_allowed_packet';",
+            &opts,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        if let Some(first) = stmts.first() {
+            if let Some(row) = first.rows.first() {
+                if let Some(val) = row.get(1) {
+                    let parsed = val
+                        .as_u64()
+                        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                    if let Some(pkt) = parsed {
+                        return ((pkt * 70) / 100).clamp(512_000, 4_000_000) as usize;
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_MAX_INSERT_SQL_BYTES
+}
 
 fn source_opts(db: &Option<String>) -> QueryOptions {
     QueryOptions {
@@ -772,17 +806,19 @@ fn source_opts(db: &Option<String>) -> QueryOptions {
     }
 }
 
-fn wrap_transaction_sql(tgt_engine: DatabaseEngine, statements: &[String]) -> String {
-    let body = statements.join("\n");
-    match tgt_engine {
-        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
-            format!("START TRANSACTION;\n{}\nCOMMIT;", body)
-        }
-        DatabaseEngine::Mssql => format!("BEGIN TRANSACTION;\n{}\nCOMMIT;", body),
-        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb | DatabaseEngine::Sqlite => {
-            format!("BEGIN;\n{}\nCOMMIT;", body)
-        }
+fn wrap_transaction_statements(tgt_engine: DatabaseEngine, chunks: &[(usize, String)]) -> Vec<String> {
+    let mut stmts = Vec::with_capacity(chunks.len() + 2);
+    let begin = match tgt_engine {
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => "START TRANSACTION;",
+        DatabaseEngine::Mssql => "BEGIN TRANSACTION;",
+        DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb | DatabaseEngine::Sqlite => "BEGIN;",
+    };
+    stmts.push(begin.to_string());
+    for (_, s) in chunks {
+        stmts.push(s.clone());
     }
+    stmts.push("COMMIT;".to_string());
+    stmts
 }
 
 fn build_insert_chunks(
@@ -793,6 +829,7 @@ fn build_insert_chunks(
     fq: &str,
     col_list: &str,
     has_identity: bool,
+    max_insert_bytes: usize,
 ) -> Vec<(usize, String)> {
     let mut chunks = Vec::new();
     let prefix = format!("INSERT INTO {} ({}) VALUES ", fq, col_list);
@@ -816,7 +853,7 @@ fn build_insert_chunks(
 
         if !current_values.is_empty()
             && (current_values.len() >= MAX_ROWS_PER_INSERT
-                || current_bytes + add_bytes > MAX_INSERT_SQL_BYTES)
+                || current_bytes + add_bytes > max_insert_bytes)
         {
             let count = current_values.len();
             let insert = format!("{}{};", prefix, current_values.join(", "));
@@ -1004,6 +1041,7 @@ async fn transfer_one(
     tgt: &ManagedSession,
     src_ver: &str,
     tgt_ver: &str,
+    max_insert_bytes: usize,
     req: &DataTransferRequest,
     spec: &DataTransferTableSpec,
     estimates: &HashMap<String, u64>,
@@ -1098,6 +1136,7 @@ async fn transfer_one(
             )));
         }
     }
+    let mut created_new_table = false;
     if !exists && (req.mode != DataTransferMode::DataOnly || req.create_target_if_missing) {
         let create_res = tgt
             .driver_session
@@ -1135,17 +1174,22 @@ async fn transfer_one(
                 return Err(first_err);
             }
         }
-        for idx_sql in &tp.index_ddls {
-            if let Err(idx_err) = tgt
-                .driver_session
-                .execute_query(idx_sql, &opts, cancel.clone())
-                .await
-            {
-                log.warnings.push(format!(
-                    "Index dilewati karena tidak kompatibel dengan target: {}",
-                    idx_err.message
-                ));
+        // Defer secondary indexes until after data load when transferring rows
+        if req.mode == DataTransferMode::SchemaOnly {
+            for idx_sql in &tp.index_ddls {
+                if let Err(idx_err) = tgt
+                    .driver_session
+                    .execute_query(idx_sql, &opts, cancel.clone())
+                    .await
+                {
+                    log.warnings.push(format!(
+                        "Index dilewati karena tidak kompatibel dengan target: {}",
+                        idx_err.message
+                    ));
+                }
             }
+        } else {
+            created_new_table = true;
         }
         log.schema_created = true;
         exists = true;
@@ -1182,6 +1226,90 @@ async fn transfer_one(
         .collect::<Vec<_>>()
         .join(", ");
     let has_identity = tgt_engine == DatabaseEngine::Mssql && transferable.iter().any(|c| c.auto_inc);
+    let src_ref = tp.source_structure.table.clone();
+
+    // Fast Path (SQLyog-style): Same-host server-side INSERT INTO ... SELECT ... (zero client data transfer)
+    let same_host = src.profile.id == tgt.profile.id && src_engine == tgt_engine;
+    let can_server_side_copy = same_host
+        && (matches!(
+            tgt_engine,
+            DatabaseEngine::Mysql
+                | DatabaseEngine::Mariadb
+                | DatabaseEngine::Sqlite
+                | DatabaseEngine::Mssql
+        ) || (matches!(
+            tgt_engine,
+            DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb
+        ) && req.source_database == req.target_database));
+
+    if can_server_side_copy {
+        let src_fq = qualified_table_name(&src_ref, src_engine);
+        let direct_insert = format!(
+            "INSERT INTO {} ({}) SELECT {} FROM {};",
+            fq, col_list, src_select_cols, src_fq
+        );
+        let direct_script = if has_identity {
+            format!(
+                "SET IDENTITY_INSERT {fq} ON; {direct_insert} SET IDENTITY_INSERT {fq} OFF;",
+                fq = fq,
+                direct_insert = direct_insert
+            )
+        } else {
+            direct_insert
+        };
+        if let Ok(stmts) = tgt
+            .driver_session
+            .execute_query(&direct_script, &opts, cancel.clone())
+            .await
+        {
+            let affected = stmts
+                .iter()
+                .filter_map(|s| s.affected_rows)
+                .sum::<u64>();
+            let transferred = if affected > 0 {
+                affected
+            } else {
+                estimates.get(&spec.source_table).copied().unwrap_or(0)
+            };
+            log.rows_transferred = transferred;
+            if let Some((map, jid, t_idx)) = progress {
+                update_transfer_progress(Some((map, jid)), |p| {
+                    if let Some(tp_prog) = p.tables.get_mut(t_idx) {
+                        let prev = tp_prog.rows_transferred;
+                        tp_prog.rows_transferred = transferred;
+                        if transferred > prev {
+                            p.total_rows_transferred += transferred - prev;
+                        }
+                    }
+                });
+            }
+            if created_new_table {
+                for idx_sql in &tp.index_ddls {
+                    if let Err(idx_err) = tgt
+                        .driver_session
+                        .execute_query(idx_sql, &opts, cancel.clone())
+                        .await
+                    {
+                        log.warnings.push(format!(
+                            "Index dilewati karena tidak kompatibel dengan target: {}",
+                            idx_err.message
+                        ));
+                    }
+                }
+            }
+            if is_mysql_tgt {
+                let _ = tgt
+                    .driver_session
+                    .execute_query(
+                        "SET FOREIGN_KEY_CHECKS = 1; SET UNIQUE_CHECKS = 1;",
+                        &opts,
+                        CancellationToken::new(),
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+    }
 
     let page_size = req.batch_size.clamp(100, 5000);
     let single_pk = if tp.source_structure.primary_key_columns.len() == 1 {
@@ -1196,7 +1324,6 @@ async fn transfer_one(
             .map(|c| matches!(c.kind, Kind::SmallInt | Kind::Int | Kind::BigInt))
             .unwrap_or(false)
     });
-    let src_ref = tp.source_structure.table.clone();
     let src_opts = source_opts(&req.source_database);
 
     let (mut cur_cols, mut cur_rows) = fetch_transfer_page(
@@ -1272,22 +1399,22 @@ async fn transfer_one(
             &fq,
             &col_list,
             has_identity,
+            max_insert_bytes,
         );
 
         let can_tx_batch = !req.continue_on_error
             || !matches!(tgt_engine, DatabaseEngine::Postgres | DatabaseEngine::Cockroachdb);
-        let tx_script = if can_tx_batch && !chunks.is_empty() {
-            let stmts: Vec<String> = chunks.iter().map(|(_, s)| s.clone()).collect();
-            Some(wrap_transaction_sql(tgt_engine, &stmts))
+        let tx_stmts = if can_tx_batch && !chunks.is_empty() {
+            Some(wrap_transaction_statements(tgt_engine, &chunks))
         } else {
             None
         };
 
         let insert_fut = async {
-            if let Some(ref batched_sql) = tx_script {
+            if let Some(ref stmts) = tx_stmts {
                 if tgt
                     .driver_session
-                    .execute_query(batched_sql, &opts, cancel.clone())
+                    .execute_raw_batch(stmts, &opts, cancel.clone())
                     .await
                     .is_ok()
                 {
@@ -1419,6 +1546,20 @@ async fn transfer_one(
             None => break,
         }
     }
+    if created_new_table {
+        for idx_sql in &tp.index_ddls {
+            if let Err(idx_err) = tgt
+                .driver_session
+                .execute_query(idx_sql, &opts, cancel.clone())
+                .await
+            {
+                log.warnings.push(format!(
+                    "Index dilewati karena tidak kompatibel dengan target: {}",
+                    idx_err.message
+                ));
+            }
+        }
+    }
     if is_mysql_tgt {
         let _ = tgt
             .driver_session
@@ -1459,20 +1600,13 @@ pub async fn execute_transfer(
 
     let started = Instant::now();
     let estimates = row_estimates(src, &req.source_database, &req.source_schema).await;
-    let src_ver = src
-        .driver_session
-        .get_server_info()
-        .await
-        .ok()
-        .map(|s| s.version)
-        .unwrap_or_default();
-    let tgt_ver = tgt
-        .driver_session
-        .get_server_info()
-        .await
-        .ok()
-        .map(|s| s.version)
-        .unwrap_or_default();
+    let (src_info_res, tgt_info_res, max_insert_bytes) = tokio::join!(
+        src.driver_session.get_server_info(),
+        tgt.driver_session.get_server_info(),
+        detect_max_insert_bytes(tgt)
+    );
+    let src_ver = src_info_res.ok().map(|s| s.version).unwrap_or_default();
+    let tgt_ver = tgt_info_res.ok().map(|s| s.version).unwrap_or_default();
 
     if let Some(map) = progress {
         let initial_tables: Vec<TransferTableProgress> = req
@@ -1521,137 +1655,157 @@ pub async fn execute_transfer(
         );
     }
 
-    let mut logs = Vec::with_capacity(req.tables.len());
-    let mut cancelled = false;
     let progress_ref = progress.map(|m| (m, job_id));
+    let concurrency = if req.tables.len() <= 1 || tgt.profile.engine == DatabaseEngine::Sqlite {
+        1
+    } else {
+        PARALLEL_TABLE_WORKERS
+    };
+    let sem = tokio::sync::Semaphore::new(concurrency);
+    let exec_cancel = cancel.child_token();
+    let stop_on_error = std::sync::atomic::AtomicBool::new(false);
 
-    for (t_idx, spec) in req.tables.iter().enumerate() {
-        let t0 = Instant::now();
-        let mut log = TableTransferLog {
-            source_table: spec.source_table.clone(),
-            target_table: spec.target_table.clone(),
-            status: "succeeded".into(),
-            schema_created: false,
-            rows_transferred: 0,
-            batches_failed: 0,
-            duration_ms: 0,
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        };
+    let futs = req.tables.iter().enumerate().map(|(t_idx, spec)| {
+        let sem_ref = &sem;
+        let exec_cancel_ref = &exec_cancel;
+        let user_cancel_ref = &cancel;
+        let stop_ref = &stop_on_error;
+        let src_ver_ref = &src_ver;
+        let tgt_ver_ref = &tgt_ver;
+        let estimates_ref = &estimates;
+        async move {
+            let _permit = sem_ref.acquire().await.ok();
+            let t0 = Instant::now();
+            let mut log = TableTransferLog {
+                source_table: spec.source_table.clone(),
+                target_table: spec.target_table.clone(),
+                status: "succeeded".into(),
+                schema_created: false,
+                rows_transferred: 0,
+                batches_failed: 0,
+                duration_ms: 0,
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            };
 
-        if cancel.is_cancelled() {
-            log.status = "cancelled".into();
-            log.duration_ms = 0;
+            if user_cancel_ref.is_cancelled() || stop_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                log.status = "cancelled".into();
+                log.duration_ms = 0;
+                if user_cancel_ref.is_cancelled() {
+                    update_transfer_progress(progress_ref, |p| {
+                        p.cancelled = true;
+                        if let Some(tp) = p.tables.get_mut(t_idx) {
+                            tp.status = "cancelled".into();
+                        }
+                    });
+                }
+                return log;
+            }
+
             update_transfer_progress(progress_ref, |p| {
-                p.cancelled = true;
+                p.current_table = Some(spec.source_table.clone());
                 if let Some(tp) = p.tables.get_mut(t_idx) {
-                    tp.status = "cancelled".into();
+                    tp.status = "running".into();
                 }
             });
-            logs.push(log);
-            cancelled = true;
-            continue;
-        }
 
-        update_transfer_progress(progress_ref, |p| {
-            p.current_table = Some(spec.source_table.clone());
-            if let Some(tp) = p.tables.get_mut(t_idx) {
-                tp.status = "running".into();
-            }
-        });
-
-        let table_prog = progress.map(|m| (m, job_id, t_idx));
-        match transfer_one(
-            src,
-            tgt,
-            &src_ver,
-            &tgt_ver,
-            req,
-            spec,
-            &estimates,
-            &cancel,
-            &mut log,
-            table_prog,
-        )
-        .await
-        {
-            Ok(()) => {
-                if log.status == "cancelled" {
-                    cancelled = true;
-                } else if log.batches_failed > 0 {
-                    log.status = "partial".into();
+            let table_prog = progress.map(|m| (m, job_id, t_idx));
+            match transfer_one(
+                src,
+                tgt,
+                src_ver_ref,
+                tgt_ver_ref,
+                max_insert_bytes,
+                req,
+                spec,
+                estimates_ref,
+                exec_cancel_ref,
+                &mut log,
+                table_prog,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if log.status == "cancelled" {
+                        // keep cancelled
+                    } else if log.batches_failed > 0 {
+                        log.status = "partial".into();
+                    }
+                }
+                Err(e) => {
+                    log.status = if log.rows_transferred > 0 { "partial" } else { "failed" }.into();
+                    log.errors.push(e.message.clone());
                 }
             }
-            Err(e) => {
-                log.status = if log.rows_transferred > 0 { "partial" } else { "failed" }.into();
-                log.errors.push(e.message.clone());
-            }
-        }
-        log.duration_ms = t0.elapsed().as_millis() as u64;
+            log.duration_ms = t0.elapsed().as_millis() as u64;
 
-        let final_status = log.status.clone();
-        let final_rows = log.rows_transferred;
-        let final_batches_failed = log.batches_failed;
-        let final_err = log.errors.first().cloned();
-        update_transfer_progress(progress_ref, |p| {
-            p.completed_tables += 1;
-            if final_status == "succeeded" {
-                p.succeeded_tables += 1;
-            } else if final_status == "failed" || final_status == "partial" {
-                p.failed_tables += 1;
-            }
-            if final_status == "cancelled" {
-                p.cancelled = true;
-            }
-            if let Some(tp) = p.tables.get_mut(t_idx) {
-                let prev = tp.rows_transferred;
-                tp.status = final_status.clone();
-                tp.rows_transferred = final_rows;
-                tp.batches_failed = final_batches_failed;
-                tp.error_summary = final_err.clone();
-                if final_rows > prev {
-                    p.total_rows_transferred += final_rows - prev;
+            let final_status = log.status.clone();
+            let final_rows = log.rows_transferred;
+            let final_batches_failed = log.batches_failed;
+            let final_err = log.errors.first().cloned();
+            update_transfer_progress(progress_ref, |p| {
+                p.completed_tables += 1;
+                if final_status == "succeeded" {
+                    p.succeeded_tables += 1;
+                } else if final_status == "failed" || final_status == "partial" {
+                    p.failed_tables += 1;
                 }
+                if final_status == "cancelled" && user_cancel_ref.is_cancelled() {
+                    p.cancelled = true;
+                }
+                if let Some(tp) = p.tables.get_mut(t_idx) {
+                    let prev = tp.rows_transferred;
+                    tp.status = final_status.clone();
+                    tp.rows_transferred = final_rows;
+                    tp.batches_failed = final_batches_failed;
+                    tp.error_summary = final_err.clone();
+                    if final_rows > prev {
+                        p.total_rows_transferred += final_rows - prev;
+                    }
+                }
+            });
+
+            if let Some(store) = logger {
+                let lvl = if log.status == "succeeded" {
+                    "INFO"
+                } else if log.status == "failed" {
+                    "ERROR"
+                } else {
+                    "WARN"
+                };
+                let err_note = log
+                    .errors
+                    .first()
+                    .map(|e| format!(" — {}", e))
+                    .unwrap_or_default();
+                store.append_log(
+                    lvl,
+                    "transfer",
+                    Some(&tgt.profile.name),
+                    &format!(
+                        "Table {}/{} '{}' → '{}': {} ({} rows, {}ms){}",
+                        t_idx + 1,
+                        req.tables.len(),
+                        log.source_table,
+                        log.target_table,
+                        log.status.to_uppercase(),
+                        log.rows_transferred,
+                        log.duration_ms,
+                        err_note
+                    ),
+                );
             }
-        });
 
-        if let Some(store) = logger {
-            let lvl = if log.status == "succeeded" {
-                "INFO"
-            } else if log.status == "failed" {
-                "ERROR"
-            } else {
-                "WARN"
-            };
-            let err_note = log
-                .errors
-                .first()
-                .map(|e| format!(" — {}", e))
-                .unwrap_or_default();
-            store.append_log(
-                lvl,
-                "transfer",
-                Some(&tgt.profile.name),
-                &format!(
-                    "Table {}/{} '{}' → '{}': {} ({} rows, {}ms){}",
-                    t_idx + 1,
-                    req.tables.len(),
-                    log.source_table,
-                    log.target_table,
-                    log.status.to_uppercase(),
-                    log.rows_transferred,
-                    log.duration_ms,
-                    err_note
-                ),
-            );
+            if log.status == "failed" && !req.continue_on_error {
+                stop_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                exec_cancel_ref.cancel();
+            }
+            log
         }
+    });
 
-        let stop = log.status == "failed" && !req.continue_on_error;
-        logs.push(log);
-        if stop {
-            break;
-        }
-    }
+    let logs = futures::future::join_all(futs).await;
+    let cancelled = cancel.is_cancelled() || logs.iter().any(|l| l.status == "cancelled" && cancel.is_cancelled());
 
     update_transfer_progress(progress_ref, |p| {
         p.finished = true;

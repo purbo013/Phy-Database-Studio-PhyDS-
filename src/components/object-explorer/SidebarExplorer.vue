@@ -405,6 +405,9 @@ watch(filterQuery, () => {
 });
 
 function sessionForProfile(profileId: string): ActiveSessionInfo | undefined {
+  if (connStore.activeSession?.profileId === profileId) {
+    return connStore.activeSession;
+  }
   return connStore.sessions.find((s) => s.profileId === profileId);
 }
 

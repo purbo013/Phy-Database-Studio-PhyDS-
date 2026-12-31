@@ -41,6 +41,7 @@ import CommandPaletteModal from '@/components/layout/CommandPaletteModal.vue';
 import GlobalLogsDrawer from '@/components/layout/GlobalLogsDrawer.vue';
 import StatusBar from '@/components/layout/StatusBar.vue';
 import TopToolbar from '@/components/layout/TopToolbar.vue';
+import ConnectionTabBar from '@/components/layout/ConnectionTabBar.vue';
 import MonitoringView from '@/components/monitoring/MonitoringView.vue';
 import SidebarExplorer from '@/components/object-explorer/SidebarExplorer.vue';
 import MonacoSqlEditor from '@/components/sql-editor/MonacoSqlEditor.vue';
@@ -246,6 +247,9 @@ onBeforeUnmount(() => {
     <div class="h-0.5 w-full shrink-0 bg-transparent">
       <IndeterminateBar :active="activityStore.isBusy" />
     </div>
+
+    <!-- Top Connection Tabs (SQLyog-style multi-session tabs, supports same profile in multiple tabs) -->
+    <ConnectionTabBar @open-connection-modal="openNewConnection" />
 
     <!-- Main Workbench Body -->
     <div class="flex-1 min-h-0 flex overflow-hidden">

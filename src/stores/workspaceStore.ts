@@ -27,7 +27,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   const activeTabId = ref<string>('sql-welcome');
   const activeTabByScope = ref<Record<string, string>>({ __global__: 'sql-welcome' });
-  const tabScopeMode = ref<'all' | 'current'>('all');
+  const tabScopeMode = ref<'all' | 'current'>('current');
   const closedTabsStack = ref<WorkspaceTab[]>([]);
   const bottomDrawerTab = ref<'results' | 'messages' | 'history' | 'snippets' | 'logs'>('results');
   let switchingFromTabSelect = false;
@@ -61,8 +61,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (tabScopeMode.value === 'all') {
       return tabs.value;
     }
-    const pid = activeProfileId.value;
-    return tabs.value.filter((t) => isSharedTab(t) || (t.profileId ?? null) === pid);
+    const sid = connStore.activeSessionId;
+    if (!sid) {
+      return tabs.value.filter((t) => isSharedTab(t) || (t.profileId ?? null) === null);
+    }
+    return tabs.value.filter((t) => isSharedTab(t) || (t.sessionId ?? null) === sid);
   });
 
   const activeTab = computed<WorkspaceTab | null>(
@@ -168,11 +171,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   watch(
     () => [connStore.activeSession?.profileId ?? null, connStore.activeSession?.sessionId ?? null] as const,
     ([pid, sid]) => {
-      const scopeKey = pid ?? '__global__';
+      const scopeKey = sid ?? pid ?? '__global__';
       if (pid && sid) {
-        // Keep existing tabs for this connection bound to the latest active sessionId
+        const activeSessionIds = new Set(connStore.sessions.map((s) => s.sessionId));
+        // Only bind tabs of this profile that have no active session (e.g. restored or reconnected),
+        // never steal tabs belonging to another active session of the same profile.
         for (const t of tabs.value) {
-          if (t.profileId === pid) {
+          if (t.profileId === pid && (!t.sessionId || !activeSessionIds.has(t.sessionId))) {
             t.sessionId = sid;
           }
         }
@@ -180,12 +185,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const welcome = tabs.value.find(
           (t) => t.id === 'sql-welcome' && t.profileId === null && !t.dirty,
         );
-        const ownTabs = tabs.value.filter((t) => t.profileId === pid);
-        if (ownTabs.length === 0 && welcome) {
-          welcome.profileId = pid;
-          welcome.sessionId = sid;
-          welcome.database = connStore.activeDatabase;
-          welcome.schema = connStore.activeSchema;
+        const ownTabs = tabs.value.filter((t) => t.sessionId === sid);
+        if (ownTabs.length === 0) {
+          if (welcome) {
+            welcome.profileId = pid;
+            welcome.sessionId = sid;
+            welcome.database = connStore.activeDatabase;
+            welcome.schema = connStore.activeSchema;
+          } else if (!switchingFromTabSelect) {
+            newSqlTab({
+              sessionId: sid,
+              profileId: pid,
+              database: connStore.activeDatabase,
+              schema: connStore.activeSchema,
+            });
+            return;
+          }
         }
       }
 
@@ -198,7 +213,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const remembered = activeTabByScope.value[scopeKey];
         const target =
           visibleTabs.value.find((t) => t.id === remembered) ??
-          visibleTabs.value.find((t) => (t.profileId ?? null) === pid) ??
+          visibleTabs.value.find((t) => (t.sessionId ?? null) === sid) ??
           visibleTabs.value[0];
         if (target) {
           activeTabId.value = target.id;
